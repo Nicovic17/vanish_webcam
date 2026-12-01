@@ -7,6 +7,7 @@ import numpy as np
 
 from local_app import goku_settings as settings
 from local_app import vanish_cam as app
+from local_app.test_video_output import drawn_texts
 
 
 class SettingsTests(unittest.TestCase):
@@ -16,24 +17,32 @@ class SettingsTests(unittest.TestCase):
         for text in ('0','-1','nan','inf','1.2.3','abc'):
             with self.assertRaises(ValueError):
                 settings.parse_goku_delay(text)
+        with self.assertRaisesRegex(ValueError,'greater than zero'):
+            settings.parse_goku_delay('0')
 
-    def dialog(self,keys,check=None):
+    def dialog(self,keys):
         with ExitStack() as stack:
             for name in ('namedWindow','setMouseCallback','imshow','destroyWindow'):
                 stack.enter_context(patch.object(settings.cv2,name))
             stack.enter_context(patch.object(settings.cv2,'getWindowProperty',return_value=1))
             stack.enter_context(patch.object(settings.cv2,'waitKey',side_effect=keys))
-            return settings.choose_goku_delay(check_license=check)
+            return settings.choose_goku_delay()
+
+    def test_dialog_is_english_and_fits(self):
+        texts=drawn_texts(lambda:self.dialog([13]))
+        drawn=[text for _,text,_,_ in texts]
+        for expected in ('GOKU - GESTURE HOLD TIME','Cancel','Continue'):
+            self.assertIn(expected,drawn)
+        for window_width,text,left,width in texts:
+            self.assertLessEqual(left+width,window_width-50,text)
 
     def test_keyboard_default_and_fractional_entry_replace_default(self):
         self.assertEqual(self.dialog([13]),1)
         for text in ('0.5','0.1','0,5','.5'):
             self.assertEqual(self.dialog([*map(ord,text),13]),float(text.replace(',','.')))
 
-    def test_invalid_zero_can_be_corrected_and_license_checked_while_typing(self):
-        check=Mock()
-        self.assertEqual(self.dialog([ord('0'),13,ord('0'),ord('.'),ord('5'),13],check),.5)
-        self.assertEqual(check.call_count,6)
+    def test_invalid_zero_can_be_corrected(self):
+        self.assertEqual(self.dialog([ord('0'),13,ord('0'),ord('.'),ord('5'),13]),.5)
         self.assertIsNone(self.dialog([27]))
 
     def test_camera_then_delay_then_video_and_cancellation(self):

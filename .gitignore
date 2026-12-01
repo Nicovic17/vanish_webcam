@@ -6,29 +6,15 @@ __pycache__/
 /models/*
 !/models/blaze_face_short_range.tflite
 *.part
-/build/
-/dist/*
-*.exe
 
 # Keep local Markdown documents out of Git; publish only the main README.
 *.[mM][dD]
 !/README.md
 
-# Local Firebase administrator credentials and environment files.
-/license_config.json
-/vanishcam-licenses-*.json
-*firebase-adminsdk*.json
+# Secrets
 *service-account*.json
 *.pem
 *.key
 .env
 .env.*
 !.env.example
-
-# Firebase emulator and Node build artifacts.
-/licensing_backend/node_modules/
-/licensing_backend/.firebase/
-/licensing_backend/.firebase-config/
-/licensing_backend/firestore.rules
-/licensing_backend/*debug.log
-/licensing_backend/npm-debug.log*
