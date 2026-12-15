@@ -37,7 +37,7 @@ def scene():
 class ItachiGestureTests(unittest.TestCase):
     def test_full_menu_selects_itachi_with_seven(self):
         with patch.object(app.cv2, "namedWindow"), patch.object(app.cv2, "setMouseCallback"), \
-             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "waitKey", return_value=ord("5")), \
              patch.object(app.cv2, "getWindowProperty", return_value=1):
             self.assertEqual(app.choose_mode(), "itachi")

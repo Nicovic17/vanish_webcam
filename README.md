@@ -19,6 +19,23 @@ the licensed full EXE reports its session mode as `full`, so a valid license
 does not stop renewing while that effect runs.
 
 
+## Linux local build
+
+With [mise](https://mise.jdx.dev/) installed, run `mise trust`, `mise install`, then
+`mise run build` on Linux. The build downloads missing models and runs a self-test.
+`dist/VanishCam` is a single executable with all five modes and the same local
+behavior as the Python development version. No Python or mise needed to run it.
+
+Run `mise run start` or `./dist/VanishCam`. The picker prefers physical cameras.
+For virtual output, load `v4l2loopback` on the host. For example, with a webcam
+on `/dev/video1` and loopback on `/dev/video0`:
+
+```sh
+./dist/VanishCam --camera 1 --virtual-device /dev/video0
+```
+
+Use `--no-virtual-camera` for preview only.
+
 ## Windows executables
 
 [Browse the shop](https://nicoaauriemma.vercel.app/shop) for published downloads. To build from these sources, first copy `license_config.example.json` to the Git-ignored `license_config.json` and fill in the Firebase project ID and client API key. Then run `BUILD_WINDOWS.bat`. It creates four standalone EXEs in `dist/`:

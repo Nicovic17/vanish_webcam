@@ -64,6 +64,25 @@ class VirtualCameraTests(unittest.TestCase):
 
 
 class MenuTests(unittest.TestCase):
+    def test_closing_last_qt_window_cancels_menu(self):
+        closed = app.cv2.error()
+        closed.code = app.cv2.Error.StsNullPtr
+        with patch.object(app.cv2, "namedWindow"), patch.object(app.cv2, "setMouseCallback"), \
+             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyAllWindows"), \
+             patch.object(app.cv2, "waitKey", return_value=-1), \
+             patch.object(app.cv2, "getWindowProperty", side_effect=closed):
+            self.assertIsNone(app.choose_mode())
+
+    def test_linux_selector_skips_loopback_before_physical_camera(self):
+        with patch.object(app.sys, "platform", "linux"), \
+             patch.object(Path, "is_dir", autospec=True, side_effect=lambda p: p.parent.name == "video1"), \
+             patch.object(app, "open_camera", side_effect=RuntimeError("busy")) as opening, \
+             patch.object(app.cv2, "namedWindow"), patch.object(app.cv2, "setMouseCallback"), \
+             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyAllWindows"), \
+             patch.object(app.cv2, "waitKey", return_value=27):
+            self.assertIsNone(app.choose_camera())
+        opening.assert_called_once_with(1, 640, 360)
+
     def test_camera_selector_previews_and_switches_devices(self):
         cameras = [Mock(), Mock()]
         for camera in cameras:
@@ -72,10 +91,10 @@ class MenuTests(unittest.TestCase):
              patch.object(app.cv2, "namedWindow"), \
              patch.object(app.cv2, "setMouseCallback"), \
              patch.object(app.cv2, "imshow"), \
-             patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "getWindowProperty", return_value=1), \
              patch.object(app.cv2, "waitKey", side_effect=(ord("1"), 13)):
-            self.assertEqual(app.choose_camera(), 1)
+            self.assertEqual(app.choose_camera(initial_index=0), 1)
         opening.assert_has_calls((call(0, 640, 360), call(1, 640, 360)))
         for camera in cameras:
             camera.release.assert_called_once()
@@ -87,10 +106,10 @@ class MenuTests(unittest.TestCase):
              patch.object(app.cv2, "namedWindow"), \
              patch.object(app.cv2, "setMouseCallback"), \
              patch.object(app.cv2, "imshow"), \
-             patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "getWindowProperty", return_value=1), \
              patch.object(app.cv2, "waitKey", side_effect=(13, ord("1"), 13)):
-            self.assertEqual(app.choose_camera(), 1)
+            self.assertEqual(app.choose_camera(initial_index=0), 1)
         camera.release.assert_called_once()
 
     def test_camera_selector_waits_for_first_preview_frame(self):
@@ -103,10 +122,10 @@ class MenuTests(unittest.TestCase):
              patch.object(app.cv2, "namedWindow"), \
              patch.object(app.cv2, "setMouseCallback"), \
              patch.object(app.cv2, "imshow"), \
-             patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "getWindowProperty", return_value=1), \
              patch.object(app.cv2, "waitKey", side_effect=(13, 13)):
-            self.assertEqual(app.choose_camera(), 0)
+            self.assertEqual(app.choose_camera(initial_index=0), 0)
         self.assertEqual(camera.read.call_count, 2)
         camera.release.assert_called_once()
 
@@ -145,21 +164,21 @@ class MenuTests(unittest.TestCase):
 
     def test_combined_edition_menu_has_only_normal_and_particles(self):
         with patch.object(app.cv2, "namedWindow"), patch.object(app.cv2, "setMouseCallback"), \
-             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "waitKey", return_value=ord("2")), \
              patch.object(app.cv2, "getWindowProperty", return_value=1):
             self.assertEqual(app.choose_mode(("normal", "particles")), "particles")
 
     def test_particles_can_be_selected_with_three(self):
         with patch.object(app.cv2, "namedWindow"), patch.object(app.cv2, "setMouseCallback"), \
-             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "waitKey", return_value=ord("3")), \
              patch.object(app.cv2, "getWindowProperty", return_value=1):
             self.assertEqual(app.choose_mode(), "particles")
 
     def test_goku_can_be_selected_with_four(self):
         with patch.object(app.cv2, "namedWindow"), patch.object(app.cv2, "setMouseCallback"), \
-             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "imshow"), patch.object(app.cv2, "destroyAllWindows"), \
              patch.object(app.cv2, "waitKey", return_value=ord("4")), \
              patch.object(app.cv2, "getWindowProperty", return_value=1):
             self.assertEqual(app.choose_mode(), "goku")
@@ -191,6 +210,7 @@ class VideoLoopTests(unittest.TestCase):
             destroy = mocks.enter_context(patch.object(app.cv2, "destroyAllWindows"))
             mocks.enter_context(patch.object(app.cv2, "imshow", side_effect=lambda name, frame: displayed.append(frame.copy())))
             keys = (0, 0, ord("v") if gesture[0] != "Victory" else 0, 0, ord("q"))
+            mocks.enter_context(patch.object(app.cv2, "getWindowProperty", return_value=1))
             mocks.enter_context(patch.object(app.cv2, "waitKey", side_effect=keys))
             mocks.enter_context(patch.object(app.cv2, "putText", side_effect=AssertionError("Overlay vietato")))
             mocks.enter_context(patch("builtins.print"))
@@ -283,6 +303,7 @@ class VideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch.object(app.cv2, "resizeWindow"))
             mocks.enter_context(patch.object(app.cv2, "destroyAllWindows"))
             mocks.enter_context(patch.object(app.cv2, "imshow", side_effect=lambda name, frame: displayed.append(frame.copy())))
+            mocks.enter_context(patch.object(app.cv2, "getWindowProperty", return_value=1))
             mocks.enter_context(patch.object(app.cv2, "waitKey", side_effect=keys))
             printed = mocks.enter_context(patch("builtins.print"))
             with ExitStack() as resources:

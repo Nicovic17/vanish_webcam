@@ -1,0 +1,20 @@
+[tools]
+python = "3.12.14"
+uv = "0.13.9"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
+
+[tasks.build]
+description = "Build and check the local Linux executable"
+run = '''
+set -eu
+uv pip install -r requirements.txt pyinstaller==6.22.3
+python -c 'from vanish_cam import download_models; download_models("normal"); download_models("goku")'
+python -m PyInstaller --noconfirm VanishCam.spec
+dist/VanishCam --self-test
+'''
+
+[tasks.start]
+description = "Run the local Linux executable"
+run = "dist/VanishCam"

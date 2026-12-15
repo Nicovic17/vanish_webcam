@@ -187,9 +187,12 @@ class EntryPointTests(unittest.TestCase):
 
     def test_self_test_can_check_resources_but_never_calls_activation(self):
         with patch.object(app.sys, 'argv', ['vanish_cam.py','--self-test']), \
+             patch.object(app.sys, 'frozen', True, create=True), \
+             patch.object(app, 'load_config') as config, \
              patch.object(app, 'activate_license') as activation, \
              patch.object(app, 'run', return_value=0):
             self.assertEqual(app.main(), 0)
+        config.assert_called_once_with()
         activation.assert_not_called()
 
     def test_revocation_before_send_closes_devices_and_sends_no_frame(self):

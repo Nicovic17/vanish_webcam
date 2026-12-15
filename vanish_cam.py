@@ -26,6 +26,7 @@ from mediapipe.tasks.python import vision
 
 try:
     from .goku_settings import choose_goku_delay
+    from .window_utils import window_closed
     from .itachi_effect import CROW_SHEET_PATH, SHARINGAN_PATH, EFFECT_SECONDS as ITACHI_SECONDS, ItachiCrowEffect, ItachiGestureGate, ItachiPoseRecognizer, load_crow_sprites, load_sharingan_art
     from .license_client import LicenseError, activate_license, load_config, show_license_error
     from .goku_effect import (
@@ -40,6 +41,7 @@ try:
     from .vanish_sound import SOUND_PATH, TELEPORT_SOUND_PATH, VanishSound
 except ImportError:
     from goku_settings import choose_goku_delay
+    from window_utils import window_closed
     from itachi_effect import CROW_SHEET_PATH, SHARINGAN_PATH, EFFECT_SECONDS as ITACHI_SECONDS, ItachiCrowEffect, ItachiGestureGate, ItachiPoseRecognizer, load_crow_sprites, load_sharingan_art
     from license_client import LicenseError, activate_license, load_config, show_license_error
     from goku_effect import (
@@ -227,15 +229,21 @@ def choose_mode(available: tuple[str, ...] | None = None, check_license=None) ->
                     selected[0] = candidate
             elif key in (ord("q"), 27):
                 return None
-            if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+            if window_closed(title):
                 return None
         return selected[0]
     finally:
-        cv2.destroyWindow(title)
+        cv2.destroyAllWindows()
 
 
-def choose_camera(initial_index: int = 0, mirror: bool = True, check_license=None) -> int | None:
+def choose_camera(initial_index: int | None = None, mirror: bool = True, check_license=None) -> int | None:
     """Preview camera indices 0-9 before opening the clean video output."""
+    if initial_index is None:
+        initial_index = 0
+        if sys.platform == "linux":
+            # A loopback device can occupy video0 and block waiting for our own output.
+            initial_index = next((i for i in range(10)
+                                  if Path(f"/sys/class/video4linux/video{i}/device").is_dir()), 0)
     title = "Scegli webcam"
     selected = [max(0, min(9, initial_index))]
     confirmed = [False]
@@ -327,12 +335,12 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, check_license=Non
                 return None
             if confirmed[0] and preview_ready:
                 return selected[0]
-            if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+            if window_closed(title):
                 return None
     finally:
         if capture is not None:
             capture.release()
-        cv2.destroyWindow(title)
+        cv2.destroyAllWindows()
 
 
 def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
@@ -347,13 +355,14 @@ def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
             backend=args.virtual_backend, device=args.virtual_device,
         )
     except (ImportError, RuntimeError, OSError, ValueError) as error:
-        message = (
-            "Webcam virtuale non disponibile. Installa OBS Studio (con il driver "
-            "OBS Virtual Camera) oppure Unity Capture. Se usi OBS Virtual Camera, "
-            "ferma 'Avvia fotocamera virtuale' in OBS. "
-            "Avvia da AVVIA_LOCALE.bat per installare pyvirtualcam. "
-            f"Dettaglio: {error}"
+        hint = (
+            "Carica il modulo v4l2loopback e verifica i permessi del dispositivo."
+            if sys.platform == "linux" else
+            "Installa OBS Studio (con il driver OBS Virtual Camera) oppure Unity Capture. "
+            "Se usi OBS Virtual Camera, ferma 'Avvia fotocamera virtuale' in OBS. "
+            "Avvia da AVVIA_LOCALE.bat per installare pyvirtualcam."
         )
+        message = f"Webcam virtuale non disponibile. {hint} Dettaglio: {error}"
         if args.virtual_camera is True or args.virtual_backend or args.virtual_device:
             raise RuntimeError(message) from error
         print(f"[Webcam] {message}\n[Webcam] Proseguo con l'anteprima locale.")
@@ -856,7 +865,6 @@ def set_fullscreen(enabled: bool) -> None:
 
 def self_test() -> int:
     """Check bundled resources and model initialization without opening a webcam."""
-    load_config()
     modes = edition_modes()
     required = [SEGMENTER_MODEL]
     if any(mode in modes for mode in ("normal", "particles")):
@@ -1195,7 +1203,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, licens
             cv2.imshow(WINDOW_NAME, display)
 
             key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
+            if key in (ord("q"), 27) or window_closed(WINDOW_NAME):
                 break
             if key == ord(" "):
                 state.phase = "calibrating"
@@ -1270,6 +1278,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, licens
 def main() -> int:
     try:
         if any(flag in sys.argv[1:] for flag in ("--self-test", "--help", "-h")):
+            if "--self-test" in sys.argv[1:] and getattr(sys, "frozen", False):
+                load_config()
             return run()  # Model/resource checks only; never opens a camera.
         if not getattr(sys, "frozen", False):
             print("[Webcam] Avvio locale da Python: nessuna verifica licenza online.")

@@ -19,7 +19,7 @@ class SettingsTests(unittest.TestCase):
 
     def dialog(self,keys,check=None):
         with ExitStack() as stack:
-            for name in ('namedWindow','setMouseCallback','imshow','destroyWindow'):
+            for name in ('namedWindow','setMouseCallback','imshow','destroyAllWindows'):
                 stack.enter_context(patch.object(settings.cv2,name))
             stack.enter_context(patch.object(settings.cv2,'getWindowProperty',return_value=1))
             stack.enter_context(patch.object(settings.cv2,'waitKey',side_effect=keys))
@@ -92,6 +92,7 @@ class SettingsTests(unittest.TestCase):
             stack.enter_context(patch.object(app,'VanishSound',return_value=sound))
             stack.enter_context(patch.object(app,'person_mask',return_value=np.ones((80,120),np.float32)))
             stack.enter_context(patch.object(app.time,'perf_counter',side_effect=lambda:clock[0]))
+            stack.enter_context(patch.object(app.cv2,'getWindowProperty',return_value=1))
             for name in ('namedWindow','resizeWindow','destroyAllWindows','imshow'):
                 stack.enter_context(patch.object(app.cv2,name))
             stack.enter_context(patch.object(app.cv2,'waitKey',side_effect=([0]*9+[ord('q')])) )

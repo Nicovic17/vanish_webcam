@@ -5,6 +5,11 @@ import math
 import cv2
 import numpy as np
 
+if __package__:
+    from .window_utils import window_closed
+else:
+    from window_utils import window_closed
+
 
 def parse_goku_delay(text: str) -> float:
     value = float(text.strip().replace(',', '.') or '1')
@@ -49,7 +54,7 @@ def choose_goku_delay(check_license=None) -> float | None:
                 label(caption,(x1+72,348),.65)
             cv2.imshow(title,window)
             key = cv2.waitKey(30) & 0xFF
-            if key == 27 or action[0] == 'cancel' or cv2.getWindowProperty(title,cv2.WND_PROP_VISIBLE) < 1:
+            if key == 27 or action[0] == 'cancel' or window_closed(title):
                 return None
             if key in (10,13) or action[0] == 'confirm':
                 action[0] = None
@@ -70,4 +75,4 @@ def choose_goku_delay(check_license=None) -> float | None:
                     text += chr(key)
                 selected, error = False, ''
     finally:
-        cv2.destroyWindow(title)
+        cv2.destroyAllWindows()

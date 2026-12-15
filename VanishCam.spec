@@ -1,7 +1,8 @@
-"""Build the complete VanishCam and three focused Windows editions."""
+"""Build local VanishCam on Linux or all four licensed editions on Windows."""
 
 from pathlib import Path
 
+from PyInstaller.compat import is_linux
 from PyInstaller.utils.hooks import collect_dynamic_libs
 
 
@@ -45,20 +46,27 @@ editions = (
     ),
 )
 
+if is_linux:
+    editions = editions[:1]
+
 all_resources = [
     path for edition, _, extras in editions
     for path, _ in (segmenter, *extras, (root / "editions" / edition / "edition.txt", "."))
 ]
-missing = [str(path) for path in (icon_file, license_config[0], *all_resources) if not path.is_file()]
+if not is_linux:
+    all_resources.extend((icon_file, license_config[0]))
+missing = [str(path) for path in all_resources if not path.is_file()]
 if missing:
     raise SystemExit("File necessari alla build mancanti:\n" + "\n".join(missing))
 
 mediapipe_binaries = collect_dynamic_libs("mediapipe")
 executables = []
 for edition, name, extras in editions:
-    resources = (segmenter, license_config, *extras, (root / "editions" / edition / "edition.txt", "."))
+    resources = [segmenter, *extras, (root / "editions" / edition / "edition.txt", ".")]
+    if not is_linux:
+        resources.append(license_config)
     analysis = Analysis(
-        [str(root / "vanish_cam.py")],
+        [str(root / ("linux_local.py" if is_linux else "vanish_cam.py"))],
         pathex=[str(root)],
         binaries=mediapipe_binaries,
         datas=[(str(path), destination) for path, destination in resources],
@@ -66,7 +74,7 @@ for edition, name, extras in editions:
         hookspath=[],
         hooksconfig={},
         runtime_hooks=[],
-        excludes=[],
+        excludes=["tkinter"] if is_linux else [],
         noarchive=False,
     )
     archive = PYZ(analysis.pure)
@@ -82,5 +90,5 @@ for edition, name, extras in editions:
         strip=False,
         upx=False,
         console=True,
-        icon=str(icon_file),
+        icon=None if is_linux else str(icon_file),
     ))
