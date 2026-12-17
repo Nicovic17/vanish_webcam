@@ -90,7 +90,7 @@ def self_test() -> int:
     for i in range(30):
         fx.render(0.8 + i * 0.05, 1.0, person, mask, d, eyes, True, True, 0.0, 30.0)
     print(f"[Test] Rendering: {(time.perf_counter() - start) / 30 * 1000:.1f} ms/frame")
-    SoundPlayer(True)
+    SoundPlayer(True).close()
     for task in (seg, hands, eyes_tracker, renderer):
         task.close()
     print("[Test] All good: models, GPU and audio ready.")
@@ -145,7 +145,7 @@ class FrameGrabber:
 
 
 def choose_camera(mirror: bool, guard=None, output_active: bool = True) -> int | None:
-    """Live preview of the webcams (with their Windows names): +/- or 0-9 to switch,
+    """Live preview of the webcams (named on Windows): +/- or 0-9 to switch,
     Enter to confirm. Flags black images and the app's own virtual output."""
     title = "Choose your webcam"
     cameras = webcam.list_cameras()
@@ -189,7 +189,7 @@ def choose_camera(mirror: bool, guard=None, output_active: bool = True) -> int |
             elif not ready:
                 lines = ("No signal from this webcam", "")
             elif black:
-                lines = ("BLACK IMAGE: webcam used by another app,", "Windows privacy or lens cover? (see console)")
+                lines = ("BLACK IMAGE: webcam used by another app,", "camera privacy or lens cover? (see console)")
             else:
                 lines = ()
             for row, text in enumerate(lines):
@@ -449,7 +449,7 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
             elif key == ord("h"):
                 show_hud = not show_hud
             elif key == ord("m"):
-                sound.enabled = not sound.enabled and sys.platform == "win32"
+                sound.enabled = not sound.enabled and sound.available
                 print(f"[Itachi] Audio {'on' if sound.enabled else 'muted'}")
             if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
@@ -457,7 +457,7 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
                 last_debug = now
                 print(f"[Debug] {phase} {fps_est:.1f} fps")
     finally:
-        sound.stop()
+        sound.close()
         grabber.close()
         if vcam is not None:
             vcam.close()

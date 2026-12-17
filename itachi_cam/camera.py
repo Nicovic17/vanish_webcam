@@ -1,4 +1,4 @@
-"""Webcam discovery and robust opening on Windows.
+"""Webcam discovery and robust opening (Windows and macOS).
 
 Problems seen on other PCs and handled here:
 - black frames: camera used by another app, Windows privacy switch off, laptop
@@ -23,16 +23,24 @@ import cv2
 import numpy as np
 
 WINDOWS = platform.system() == "Windows"
+MACOS = platform.system() == "Darwin"
 VIRTUAL_HINTS = ("virtual", "obs", "broadcast", "unity video", "snap camera", "xsplit",
                  "manycam", "droidcam", "camo", "lsvcam", "streamlabs", "nvidia")
 OUTPUT_HINTS = ("obs virtual camera", "unity video capture")
 BLACK_LEVEL = 16          # brightest pixel below this -> the camera sends no picture
 
+PRIVACY_HELP = ((
+    " 2) macOS blocks the camera: System Settings > Privacy & Security > Camera >",
+    "    allow Terminal (or the app you launched this from), then restart it;",
+) if MACOS else (
+    " 2) Windows blocks the camera: Settings > Privacy & security > Camera >",
+    "    turn on 'Camera access' and 'Let desktop apps access your camera';",
+))
+
 BLACK_HELP = (
     "The webcam is sending a BLACK image. Common causes:",
     " 1) the webcam is already in use by another app (Zoom, Teams, Discord, browser, OBS): close it;",
-    " 2) Windows blocks the camera: Settings > Privacy & security > Camera >",
-    "    turn on 'Camera access' and 'Let desktop apps access your camera';",
+    *PRIVACY_HELP,
     " 3) lens cover or privacy key (laptops: the F key with a crossed-out camera);",
     " 4) a virtual webcam is selected (e.g. OBS Virtual Camera): choose your real one.",
 )
@@ -99,6 +107,9 @@ def _strategies():
         return (("DirectShow MJPG", cv2.CAP_DSHOW, "MJPG"),
                 ("DirectShow", cv2.CAP_DSHOW, None),
                 ("Media Foundation", cv2.CAP_MSMF, None))
+    if MACOS:
+        return (("AVFoundation", cv2.CAP_AVFOUNDATION, None),
+                ("default", cv2.CAP_ANY, None))
     return (("default", cv2.CAP_ANY, None),)
 
 
@@ -184,7 +195,7 @@ def setup_log(app_name: str = "ItachiCam") -> Path | None:
         return None
     sys.stdout = _Tee(sys.stdout, log)
     sys.stderr = _Tee(sys.stderr, log)
-    print(f"[Log] {time.strftime('%Y-%m-%d %H:%M:%S')}  Windows {platform.version()}  "
+    print(f"[Log] {time.strftime('%Y-%m-%d %H:%M:%S')}  {platform.platform()}  "
           f"OpenCV {cv2.__version__}")
     return path
 

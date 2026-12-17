@@ -344,19 +344,26 @@ def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
             backend=args.virtual_backend, device=args.virtual_device,
         )
     except (ImportError, RuntimeError, OSError, ValueError) as error:
-        message = (
-            "Webcam virtuale non disponibile. Installa OBS Studio (con il driver "
-            "OBS Virtual Camera) oppure Unity Capture. Se usi OBS Virtual Camera, "
-            "ferma 'Avvia fotocamera virtuale' in OBS. "
-            "Avvia da AVVIA_LOCALE.bat per installare pyvirtualcam. "
-            f"Dettaglio: {error}"
-        )
+        message = virtual_camera_help(error)
         if args.virtual_camera is True or args.virtual_backend or args.virtual_device:
             raise RuntimeError(message) from error
         print(f"[Webcam] {message}\n[Webcam] Proseguo con l'anteprima locale.")
         return None
     print(f"[Webcam] Uscita virtuale attiva: {camera.device} ({width}x{height}, {args.fps:g} FPS massimi)")
     return camera
+
+
+def virtual_camera_help(error: Exception) -> str:
+    if platform.system() == "Darwin":
+        return ("Webcam virtuale non disponibile. Installa OBS Studio 30 o successivo, "
+                "avvia una volta 'Avvia fotocamera virtuale' in OBS per installarla e poi fermala. "
+                "Avvia da AVVIA_LOCALE.command per installare pyvirtualcam. "
+                f"Dettaglio: {error}")
+    return ("Webcam virtuale non disponibile. Installa OBS Studio (con il driver "
+            "OBS Virtual Camera) oppure Unity Capture. Se usi OBS Virtual Camera, "
+            "ferma 'Avvia fotocamera virtuale' in OBS. "
+            "Avvia da AVVIA_LOCALE.bat per installare pyvirtualcam. "
+            f"Dettaglio: {error}")
 
 
 def send_virtual_frame(camera, frame: np.ndarray) -> None:
@@ -402,8 +409,9 @@ def download_models(mode: str = "normal") -> None:
 
 
 def open_camera(index: int, width: int, height: int) -> cv2.VideoCapture:
-    if platform.system() == "Windows":
-        capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    backend = {"Windows": cv2.CAP_DSHOW, "Darwin": cv2.CAP_AVFOUNDATION}.get(platform.system())
+    if backend is not None:
+        capture = cv2.VideoCapture(index, backend)
         if not capture.isOpened():
             capture.release()
             capture = cv2.VideoCapture(index)

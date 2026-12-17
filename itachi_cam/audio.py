@@ -1,7 +1,7 @@
 """Procedurally synthesised soundtrack, timed to the effect timeline.
 
 Generated once into ``cache/`` as WAV and played asynchronously with
-``winsound`` (no extra dependencies). Drop your own ``assets/disappear.wav``
+``winsound`` on Windows and the pygame mixer on macOS/Linux. Drop your own ``assets/disappear.wav``
 or ``assets/appear.wav`` to override either track.
 """
 
@@ -220,23 +220,60 @@ def ensure_tracks() -> dict[str, Path]:
 
 
 class SoundPlayer:
+    """``available`` says whether sound can play here; ``enabled`` is the mute switch."""
+
     def __init__(self, enabled: bool = True) -> None:
-        self.enabled = enabled and sys.platform == "win32"
-        self.tracks = ensure_tracks() if self.enabled else {}
-        if enabled and not self.enabled:
-            print("[Audio] Playback is only available on Windows (winsound).")
+        self.available = False
+        self.enabled = False
+        self.tracks: dict[str, Path] = {}
+        self.mixer = None
+        self.sounds = {}
+        self.owns_mixer = False
+        if not enabled:
+            return
+        self.tracks = ensure_tracks()
+        if sys.platform == "win32":
+            self.available = True
+        else:
+            try:
+                os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+                from pygame import mixer
+                self.owns_mixer = mixer.get_init() is None
+                if self.owns_mixer:
+                    mixer.init(frequency=SR, size=-16, channels=2, buffer=512)
+                self.sounds = {name: mixer.Sound(str(path)) for name, path in self.tracks.items()}
+                self.mixer = mixer
+                self.available = True
+            except Exception as error:  # noqa: BLE001 - the effect runs without sound
+                print(f"[Audio] Sound disabled: {error}")
+                self.close()
+        self.enabled = self.available
 
     def play(self, name: str) -> None:
         if not self.enabled or name not in self.tracks:
+            return
+        if self.mixer is not None:
+            self.stop()
+            self.sounds[name].play()
             return
         import winsound
         winsound.PlaySound(str(self.tracks[name]),
                            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
 
     def stop(self) -> None:
-        if self.enabled:
+        if self.mixer is not None:
+            for sound in self.sounds.values():
+                sound.stop()
+        elif self.available:
             import winsound
             winsound.PlaySound(None, winsound.SND_PURGE)
+
+    def close(self) -> None:
+        if self.mixer is not None:
+            self.stop()
+        if self.owns_mixer and self.mixer is not None:
+            self.mixer.quit()
+        self.mixer, self.sounds, self.owns_mixer = None, {}, False
 
 
 if __name__ == "__main__":
