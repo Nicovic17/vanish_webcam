@@ -27,7 +27,7 @@ MACOS = platform.system() == "Darwin"
 VIRTUAL_HINTS = ("virtual", "obs", "broadcast", "unity video", "snap camera", "xsplit",
                  "manycam", "droidcam", "camo", "lsvcam", "streamlabs", "nvidia")
 OUTPUT_HINTS = ("obs virtual camera", "unity video capture")
-BLACK_LEVEL = 16          # brightest pixel below this -> the camera sends no picture
+BLACK_LEVEL = 16          # flat near-black frames can also be a limited-range black signal
 
 PRIVACY_HELP = ((
     " 2) macOS blocks the camera: System Settings > Privacy & Security > Camera >",
@@ -99,7 +99,8 @@ def is_black(frame: np.ndarray | None) -> bool:
     if frame is None or frame.size == 0:
         return True
     small = frame[::8, ::8]
-    return int(small.max()) < BLACK_LEVEL
+    maximum, minimum = int(small.max()), int(small.min())
+    return maximum < 8 or (maximum <= BLACK_LEVEL and maximum - minimum <= 2)
 
 
 def _strategies():
@@ -109,7 +110,7 @@ def _strategies():
                 ("Media Foundation", cv2.CAP_MSMF, None))
     if MACOS:
         return (("AVFoundation", cv2.CAP_AVFOUNDATION, None),
-                ("default", cv2.CAP_ANY, None))
+                ("default native format", cv2.CAP_ANY, None))
     return (("default", cv2.CAP_ANY, None),)
 
 
@@ -120,10 +121,12 @@ def _open(index: int, backend: int, fourcc: str | None, width: int, height: int,
         return None
     if fourcc:
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    cap.set(cv2.CAP_PROP_FPS, fps)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    # The macOS fallback leaves the device's native format untouched.
+    if not (MACOS and backend == cv2.CAP_ANY):
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        cap.set(cv2.CAP_PROP_FPS, fps)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
 
@@ -133,7 +136,7 @@ def _probe(cap, seconds: float):
     frame = None
     while time.perf_counter() < deadline:
         ok, current = cap.read()
-        if ok and current is not None:
+        if ok and current is not None and current.size:
             frame = current
             if not is_black(frame):
                 return frame, True
@@ -151,7 +154,7 @@ def open_camera(index: int, width: int, height: int, fps: float, skip: int = 0,
                 probe_seconds: float = 2.5) -> OpenedCamera:
     """Try backend/format combinations (starting at ``skip``) until one gives a
     real image. If all are black, return the first that produced frames at all."""
-    fallback: OpenedCamera | None = None
+    fallback = None
     strategies = _strategies()
     for name, backend, fourcc in strategies[skip:] + strategies[:skip]:
         cap = _open(index, backend, fourcc, width, height, fps)
@@ -162,20 +165,27 @@ def open_camera(index: int, width: int, height: int, fps: float, skip: int = 0,
         if real:
             h, w = frame.shape[:2]
             print(f"[Webcam] {index} via {name}: ok {w}x{h}.")
-            if fallback is not None:
-                fallback.cap.release()
             return OpenedCamera(cap, frame, name, False)
         if frame is None:
             print(f"[Webcam] {index} via {name}: no frames.")
             cap.release()
         elif fallback is None:
             print(f"[Webcam] {index} via {name}: black image, trying another mode.")
-            fallback = OpenedCamera(cap, frame, name, True)
+            fallback = (name, backend, fourcc)
+            cap.release()
         else:
             print(f"[Webcam] {index} via {name}: black image.")
             cap.release()
     if fallback is not None:
-        return fallback
+        # Opening another backend while a black capture owns the camera can
+        # prevent the fallback from acquiring the device (especially AVFoundation).
+        name, backend, fourcc = fallback
+        cap = _open(index, backend, fourcc, width, height, fps)
+        if cap is not None:
+            frame, real = _probe(cap, probe_seconds)
+            if frame is not None:
+                return OpenedCamera(cap, frame, name, not real)
+            cap.release()
     raise RuntimeError(f"Webcam {index} not available: is it connected? Is another app using it?")
 
 

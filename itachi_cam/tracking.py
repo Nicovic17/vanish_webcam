@@ -44,12 +44,17 @@ def to_mp(frame_bgr: np.ndarray) -> mp.Image:
 class Segmenter:
     def __init__(self) -> None:
         options = vision.ImageSegmenterOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=str(SEGMENTER_MODEL)),
+            base_options=mp_python.BaseOptions(model_asset_path=str(SEGMENTER_MODEL), delegate=mp_python.BaseOptions.Delegate.CPU),
             running_mode=vision.RunningMode.VIDEO,
             output_confidence_masks=True, output_category_mask=False)
         self.task = vision.ImageSegmenter.create_from_options(options)
         self.clock = _Clock()
+        self.reset()
+
+    def reset(self) -> None:
         self.history: list[np.ndarray] = []
+        self.previous: np.ndarray | None = None
+        self.previous_gray: np.ndarray | None = None
 
     def __call__(self, frame_bgr: np.ndarray, ms: int, width: int, height: int,
                  dilate_frac: float = 0.035) -> tuple[np.ndarray, np.ndarray]:
@@ -64,8 +69,18 @@ class Segmenter:
             small = np.zeros((sh, sw), np.float32)
         else:
             small = np.squeeze(result.confidence_masks[0].numpy_view()).astype(np.float32)
-        # Low-res temporal max (3 frames) hides one-frame segmentation dropouts
-        # in the clean plate; the body mask itself stays sharp and current.
+        # Average confidence only where the picture is still. Following a
+        # moving silhouette with an unconditional EMA leaves a trailing edge.
+        gray = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY)
+        if self.previous is not None and self.previous.shape == small.shape:
+            moving = cv2.dilate(cv2.absdiff(gray, self.previous_gray), np.ones((9, 9), np.uint8))
+            weight = 0.22 + 0.78 * np.clip((moving.astype(np.float32) - 4) / 12, 0, 1)
+            damped = self.previous + weight * (small - self.previous)
+        else:
+            self.history.clear()
+            damped = small
+        self.previous, self.previous_gray = damped, gray
+        # Keep a conservative removal mask through brief confidence dropouts.
         self.history = (self.history + [small])[-3:]
         steady = np.max(np.stack(self.history), axis=0)
         sh, sw = small.shape
@@ -73,7 +88,8 @@ class Segmenter:
         dil = cv2.dilate((steady > 0.25).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
         dil = cv2.GaussianBlur(dil.astype(np.float32), (0, 0), k / 4)
         dil = np.clip(dil * 1.6, 0, 1)
-        soft = np.clip((cv2.GaussianBlur(small, (0, 0), 0.7) - 0.15) / 0.65, 0.0, 1.0)
+        x = np.clip((cv2.GaussianBlur(damped, (0, 0), 1.2) - 0.12) / 0.58, 0.0, 1.0)
+        soft = x * x * (3.0 - 2.0 * x)
         dil = np.maximum(dil, soft)
         mask = cv2.resize(soft, (width, height), interpolation=cv2.INTER_LINEAR)
         dil = cv2.resize(dil, (width, height), interpolation=cv2.INTER_LINEAR)
@@ -114,14 +130,14 @@ def hands_touch_at_chest(hands, mask: np.ndarray) -> bool:
     size = sum(sizes) * 0.5
     palms = [p[[0, 5, 9, 13, 17]].mean(axis=0) for p in pts]
     center = (palms[0] + palms[1]) * 0.5
-    if (abs(center[0] - (x + width * 0.5)) > max(width * 0.23, height * 0.17)
-            or not y + height * 0.19 <= center[1] <= y + height * 0.85):
+    if (abs(center[0] - (x + width * 0.5)) > max(width * 0.30, height * 0.20)
+            or not y + height * 0.15 <= center[1] <= y + height * 0.92):
         return False
-    if np.linalg.norm(palms[0] - palms[1]) > size * 1.45:
+    if np.linalg.norm(palms[0] - palms[1]) > size * 2.0:
         return False
     contact = [4, 5, 8, 9, 12, 13, 16, 17, 20]
     distances = np.linalg.norm(pts[0][contact, None] - pts[1][None, contact], axis=2)
-    return float(np.min(distances)) <= size * 0.48
+    return float(np.min(distances)) <= size * 0.65
 
 
 class HandSeal:
@@ -129,34 +145,78 @@ class HandSeal:
 
     def __init__(self) -> None:
         opts = vision.HandLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=str(HAND_MODEL)),
+            base_options=mp_python.BaseOptions(model_asset_path=str(HAND_MODEL), delegate=mp_python.BaseOptions.Delegate.CPU),
             running_mode=vision.RunningMode.VIDEO, num_hands=2,
-            min_hand_detection_confidence=0.35, min_hand_presence_confidence=0.35,
-            min_tracking_confidence=0.45)
+            min_hand_detection_confidence=0.30, min_hand_presence_confidence=0.30,
+            min_tracking_confidence=0.35)
         self.video = vision.HandLandmarker.create_from_options(opts)
         self.image = vision.HandLandmarker.create_from_options(
             replace(opts, running_mode=vision.RunningMode.IMAGE))
         self.clock = _Clock()
         self.next_retry = 0
         self.last_hand_count = 0
+        self.retry_rotation = 1
 
     def __call__(self, image: mp.Image, ms: int, mask: np.ndarray) -> bool:
-        hands = self.video.detect_for_video(image, self.clock(ms)).hand_landmarks
+        primary = self.video.detect_for_video(image, self.clock(ms))
+        hands = primary.hand_landmarks
         self.last_hand_count = len(hands)
         if hands_touch_at_chest(hands, mask):
             return True
         if ms < self.next_retry:
             return False
-        self.next_retry = ms + 170
+        self.next_retry = ms + 85
         rgb = image.numpy_view()
-        x1, x2 = round(image.width * 0.18), round(image.width * 0.82)
-        y1, y2 = round(image.height * 0.16), round(image.height * 0.95)
-        crop = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb[y1:y2, x1:x2]))
-        found = self.image.detect(crop).hand_landmarks
-        self.last_hand_count = max(self.last_hand_count, len(found))
-        mapped = [[SimpleNamespace(x=(x1 + p.x * crop.width) / image.width,
-                                   y=(y1 + p.y * crop.height) / image.height) for p in hand] for hand in found]
-        return hands_touch_at_chest(mapped, mask)
+        person = _largest_person(mask)
+        if person is None:
+            return False
+        x, y, w, h = person
+        x1, x2 = max(0, x - w // 4), min(image.width, x + w + w // 4)
+        y1, y2 = max(0, y + h // 8), min(image.height, y + h + h // 8)
+        region = rgb[y1:y2, x1:x2]
+        candidates = list(zip(hands, primary.handedness))
+        # Touching palms often overlap in the full-frame detector. Crop around
+        # the actual torso and try a sideways view, mapping back for the chest check.
+        for rotation in (0, self.retry_rotation):
+            crop = mp.Image(image_format=mp.ImageFormat.SRGB,
+                            data=np.ascontiguousarray(np.rot90(region, rotation)))
+            result = self.image.detect(crop)
+            found = result.hand_landmarks
+            self.last_hand_count = max(self.last_hand_count, len(found))
+            mapped = []
+            for hand in found:
+                if rotation == 1:
+                    points = [(1 - p.y, p.x) for p in hand]
+                elif rotation == 3:
+                    points = [(p.y, 1 - p.x) for p in hand]
+                else:
+                    points = [(p.x, p.y) for p in hand]
+                mapped.append([SimpleNamespace(x=(x1 + px * (x2 - x1)) / image.width,
+                                               y=(y1 + py * (y2 - y1)) / image.height)
+                               for px, py in points])
+            if hands_touch_at_chest(mapped, mask):
+                return True
+            candidates.extend(zip(mapped, result.handedness))
+        # Two different views may each see only one hand. Only pair detections
+        # with opposite handedness and distinct palm positions in this frame.
+        for i, (first, first_side) in enumerate(candidates):
+            for second, second_side in candidates[i + 1:]:
+                if (not first_side or not second_side or
+                        first_side[0].category_name == second_side[0].category_name or
+                        min(first_side[0].score, second_side[0].score) < 0.65):
+                    continue
+                pts = [np.array([(p.x * image.width, p.y * image.height) for p in hand])
+                       for hand in (first, second)]
+                if any(len(p) != 21 for p in pts):
+                    continue
+                centers = [p[[0, 5, 9, 13, 17]].mean(0) for p in pts]
+                sizes = [np.linalg.norm(p[9] - p[0]) for p in pts]
+                if (np.linalg.norm(centers[0] - centers[1]) > 0.40 * max(sizes)
+                        and hands_touch_at_chest([first, second], mask)):
+                    self.last_hand_count = 2
+                    return True
+        self.retry_rotation = 4 - self.retry_rotation
+        return False
 
     def close(self) -> None:
         self.video.close()
@@ -174,7 +234,7 @@ class GestureGate:
         if not pose:
             if self.release_started is None:
                 self.release_started = now
-            if now - self.release_started >= 0.3:
+            if now - self.release_started >= 0.45:
                 self.armed = True
             return False
         self.release_started = None
@@ -192,7 +252,7 @@ class GestureGate:
 class EyeTracker:
     def __init__(self) -> None:
         opts = vision.FaceLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=str(FACE_MODEL)),
+            base_options=mp_python.BaseOptions(model_asset_path=str(FACE_MODEL), delegate=mp_python.BaseOptions.Delegate.CPU),
             running_mode=vision.RunningMode.VIDEO, num_faces=1,
             min_face_detection_confidence=0.4, min_face_presence_confidence=0.4,
             min_tracking_confidence=0.4)

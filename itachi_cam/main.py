@@ -16,6 +16,8 @@ import argparse
 import sys
 import threading
 import time
+from collections import deque
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -44,6 +46,7 @@ except ImportError:
 WINDOW = "Itachi Cam"
 CALIBRATION_SECONDS = 4.0
 SAMPLE_SECONDS = 0.6
+STATE_LOG = Path(__file__).resolve().parents[1] / "state.log"
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -62,7 +65,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--static-plate", action="store_true",
                     help="Show only the captured background (default: live room, person removed)")
     ap.add_argument("--no-sound", action="store_true")
-    ap.add_argument("--no-flash", action="store_true", help="Disable the red Tsukuyomi flash")
+    ap.add_argument("--flash", action=argparse.BooleanOptionalAction, default=False,
+                    help="Enable the optional red Tsukuyomi strobe (off by default)")
     ap.add_argument("--no-hud", action="store_true", help="No text in the preview")
     ap.add_argument("--fullscreen", action="store_true")
     ap.add_argument("--gesture-debug", action="store_true")
@@ -85,10 +89,11 @@ def self_test() -> int:
     m, d = seg(person, 0, 1280, 720)
     hands(to_mp(person), 0, m)
     eyes_tracker(to_mp(person), 0)
-    fx = ItachiEffect(renderer, person, mask, q, None)
     start = time.perf_counter()
-    for i in range(30):
-        fx.render(0.8 + i * 0.05, 1.0, person, mask, d, eyes, True, True, 0.0, 30.0)
+    with renderer.ctx:
+        fx = ItachiEffect(renderer, person, mask, q, None)
+        for i in range(30):
+            fx.render(0.8 + i * 0.05, 1.0, person, mask, d, eyes, True, False, 0.0, 30.0)
     print(f"[Test] Rendering: {(time.perf_counter() - start) / 30 * 1000:.1f} ms/frame")
     SoundPlayer(True).close()
     for task in (seg, hands, eyes_tracker, renderer):
@@ -112,36 +117,62 @@ class FrameGrabber:
         self.serial = 0
         self.failed = False
         self.running = True
+        self.closed = False
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _loop(self) -> None:
         misses = 0
-        while self.running:
-            ok, frame = self.cap.read()
+        try:
+            while self.running:
+                ok, frame = self.cap.read()
+                ok = ok and frame is not None and frame.size > 0
+                with self.cond:
+                    if ok:
+                        misses = 0
+                        self.failed = False
+                        self.frame = frame
+                        self.serial += 1
+                    else:
+                        misses += 1
+                        self.failed = misses > 30
+                    self.cond.notify_all()
+                if not ok:
+                    time.sleep(0.01)
+        finally:
             with self.cond:
-                if ok:
-                    misses = 0
-                    self.frame = frame
-                    self.serial += 1
-                else:
-                    misses += 1
-                    self.failed = misses > 30
+                self.running = False
                 self.cond.notify_all()
-            if not ok:
-                time.sleep(0.01)
 
     def read(self, last_serial: int, timeout: float = 2.0):
         with self.cond:
-            self.cond.wait_for(lambda: self.serial != last_serial or self.failed or not self.running, timeout)
-            if self.failed or self.frame is None:
+            self.cond.wait_for(lambda: self.serial != last_serial or not self.running, timeout)
+            if self.serial == last_serial or self.failed or self.frame is None:
                 return None, last_serial
             return self.frame, self.serial
 
-    def close(self) -> None:
-        self.running = False
+    def close(self) -> bool:
+        with self.cond:
+            self.running = False
+            self.cond.notify_all()
         self.thread.join(timeout=1.0)
-        self.cap.release()
+        # Never release a capture concurrently with an AVFoundation read.
+        if self.thread.is_alive():
+            return False
+        if not self.closed:
+            self.cap.release()
+            self.closed = True
+        return True
+
+
+def log_phase(phase: str, gesture: str = "-") -> None:
+    line = f"{time.strftime('%H:%M:%S')} mode=itachi phase={phase} gesture={gesture}"
+    print(f"[Itachi] {line}", flush=True)
+    try:
+        with STATE_LOG.open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
+    except OSError as error:
+        print(f"[Itachi] Cannot write state.log: {error}", flush=True)
 
 
 def choose_camera(mirror: bool, guard=None, output_active: bool = True) -> int | None:
@@ -247,11 +278,17 @@ def hud(img: np.ndarray, text: str, color=(220, 220, 230)) -> np.ndarray:
     thick = max(1, round(scale * 2))
     cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
     cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
+    hint = "SPACE reset background   V vanish   R reappear   F fullscreen   Q quit"
+    horg = (org[0], int(30 * scale / 0.8))
+    cv2.putText(out, hint, horg, cv2.FONT_HERSHEY_SIMPLEX, scale * 0.8, (0, 0, 0), thick + 3, cv2.LINE_AA)
+    cv2.putText(out, hint, horg, cv2.FONT_HERSHEY_SIMPLEX, scale * 0.8, (140, 255, 170), thick, cv2.LINE_AA)
     return out
 
 
 def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     """Main loop. ``guard`` (optional) is called before every frame and may raise to stop."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     output_active = args.virtual_camera is not False
     if args.camera is None:
         args.camera = choose_camera(not args.no_mirror, guard, output_active)
@@ -263,6 +300,7 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
         raise RuntimeError(f"Webcam {chosen.label} is this app's virtual output: reading it gives "
                            "a black image. Choose your real webcam (or use --no-virtual-camera).")
     quality = QUALITY[args.quality]
+    print("[Itachi] Initializing audio and webcam.")
     sound = SoundPlayer(not args.no_sound)
     opened = open_camera(args.camera, args.width, args.height, args.fps)
     frame = opened.frame
@@ -273,14 +311,19 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
 
     grabber = FrameGrabber(opened.cap)
     last_frame = frame
+    output = frame
     reopen_skip, last_reopen = 1, time.perf_counter()
+    reopen_limit = max(2, len(webcam._strategies()))
     black_since: float | None = None
     last_new_frame = time.perf_counter()
     warned_black = False
     serial = 0
+    print("[Itachi] Initializing tracking models (CPU).")
+    segmenter, hands, eyes_tracker = Segmenter(), HandSeal(), EyeTracker()
+    print("[Itachi] Tracking models ready (CPU).")
+    print("[Itachi] Initializing crow renderer.")
     renderer = Renderer(width, height, quality.supersample, quality.msaa, quality.motion_samples)
     print(f"[Itachi] GPU: {renderer.ctx.info['GL_RENDERER']}  quality {args.quality}")
-    segmenter, hands, eyes_tracker = Segmenter(), HandSeal(), EyeTracker()
     vcam = open_virtual_camera(args, width, height)
     gate = GestureGate()
 
@@ -292,7 +335,8 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
 
     phase = "calibrating"
     phase_started = time.perf_counter()
-    samples: list[np.ndarray] = []
+    last_new_frame = last_reopen = phase_started
+    samples: deque[np.ndarray] = deque(maxlen=20)
     plate: np.ndarray | None = None
     effect: ItachiEffect | None = None
     mask = dilated = None
@@ -302,21 +346,31 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     t_start = time.perf_counter()
     fps_est = args.fps
     last_frame_t = t_start
+    log_phase(phase)
     print(f"[Itachi] Step out of the frame for {CALIBRATION_SECONDS:g} seconds: capturing the background.")
 
-    def start_effect(appearing: bool, frame_bgr: np.ndarray, now_ms: int) -> bool:
-        nonlocal effect, phase, phase_started, mask, dilated
-        mask, dilated = segmenter(frame_bgr, now_ms, width, height)
+    def set_phase(new: str, gesture: str = "-") -> None:
+        nonlocal phase, phase_started
+        phase, phase_started = new, time.perf_counter()
+        log_phase(phase, gesture)
+
+    def start_effect(appearing: bool, frame_bgr: np.ndarray, now_ms: int, gesture: str,
+                     current_mask: bool = False) -> bool:
+        nonlocal effect, mask, dilated
+        if not current_mask:
+            mask, dilated = segmenter(frame_bgr, now_ms, width, height)
         eyes_tracker(to_mp(frame_bgr), now_ms)
         try:
-            effect = ItachiEffect(renderer, frame_bgr, mask, quality, eyes_tracker.face_center)
+            # MediaPipe and HighGUI may change the thread's active GL context.
+            with renderer.ctx:
+                effect = ItachiEffect(renderer, frame_bgr, mask, quality, eyes_tracker.face_center)
         except ValueError as error:
             print(f"[Itachi] {error}.")
             return False
-        phase = "appearing" if appearing else "disappearing"
-        phase_started = time.perf_counter()
+        set_phase("appearing" if appearing else "disappearing", gesture)
         sound.play("appear" if appearing else "disappear")
         print("[Itachi] The crows gather..." if appearing else "[Itachi] Karasu Bunshin!")
+        print(f"[Itachi] Crow renderer: {len(effect.crow['t0'])} crows.")
         return True
 
     try:
@@ -324,33 +378,39 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
             previous = serial
             frame, serial = grabber.read(serial, timeout=0.5)
             tick = time.perf_counter()
-            lost = frame is None            # the driver stopped returning frames
+            lost = frame is None
             if lost:
-                if reopen_skip >= 3 and tick - last_reopen > 4.0:
-                    raise RuntimeError("The webcam stopped sending images in every mode. "
-                                       + " ".join(line.strip() for line in webcam.BLACK_HELP))
                 frame, serial = last_frame, previous
             else:
                 last_frame = frame
-                if serial != previous:
-                    last_new_frame = tick
+                last_new_frame = tick
             black = webcam.is_black(frame)
             black_since = (black_since or tick) if black else None
-            stalled = lost or tick - last_new_frame > 3.0
+            stalled = tick - last_new_frame > 3.0
             problem = stalled or (black_since is not None and tick - black_since > 3.0)
             if problem and not warned_black:
                 warned_black = True
                 print("[Webcam] No new image for 3 seconds." if stalled
                       else "\n".join(webcam.BLACK_HELP))
-            if problem and reopen_skip < 3 and tick - last_reopen > 4.0:
-                print(f"[Webcam] Reopening the webcam in another mode ({reopen_skip + 1}/3)...")
-                grabber.close()
+            if not problem:
+                warned_black = False
+            if problem and tick - last_reopen > 4.0:
+                if reopen_skip >= reopen_limit:
+                    raise RuntimeError("The webcam stopped sending usable images in every mode. "
+                                       + " ".join(line.strip() for line in webcam.BLACK_HELP))
+                print(f"[Webcam] Reopening the webcam in another mode ({reopen_skip + 1}/{reopen_limit})...")
+                if not grabber.close():
+                    raise RuntimeError("The camera driver is stuck in a read. Quit and reopen the camera.")
                 reopened = open_camera(args.camera, args.width, args.height, args.fps, skip=reopen_skip)
                 grabber, serial = FrameGrabber(reopened.cap), 0
                 reopen_skip, last_reopen = reopen_skip + 1, time.perf_counter()
-                last_new_frame, black_since, stalled = last_reopen, None, False
+                last_new_frame, black_since, stalled, lost = last_reopen, None, False, False
                 frame, black = reopened.frame, reopened.black
                 last_frame = frame
+                samples.clear()
+                segmenter.reset()
+                effect = None
+                set_phase("calibrating", "camera_reopened")
                 print(f"[Webcam] Mode {reopened.method}: {'still black' if black else 'image ok'}.")
             if not args.no_mirror:
                 frame = cv2.flip(frame, 1)
@@ -363,67 +423,81 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
                 fps_est = fps_est * 0.9 + 0.1 / dt
             ms = int((now - t_start) * 1000)
             status = ""
+            mask_current = False
 
-            if phase == "calibrating":
-                if black or stalled:
+            if lost or black:
+                # Keep the last displayed frame, including the invisible state.
+                # Never recalibrate or infer landmarks from a stale/black image.
+                if (black or stalled) and phase == "calibrating":
                     phase_started = now
                     samples.clear()
+                elif phase in ("disappearing", "appearing"):
+                    phase_started += dt
+                status = ("BLACK IMAGE: check camera privacy (console)" if black else
+                          "NO SIGNAL: waiting for a new camera frame")
+            elif phase == "calibrating":
                 elapsed = now - phase_started
                 if elapsed >= CALIBRATION_SECONDS - SAMPLE_SECONDS:
                     samples.append(frame.copy())
-                if elapsed >= CALIBRATION_SECONDS:
-                    plate = np.median(np.stack(samples[-20:]), axis=0).astype(np.uint8)
-                    samples.clear()
-                    renderer.upload_plate(plate)
-                    phase = "ready"
-                    gate.reset(armed=True)
-                    print("[Itachi] Background ready. Step back in and join your hands at your chest to vanish.")
                 output = frame
                 status = f"CAPTURING BACKGROUND: step out of the frame ({max(0.0, CALIBRATION_SECONDS - elapsed):.0f})"
-                if stalled:
-                    status = "NO SIGNAL from the webcam: check the connection (details in the console)"
-                elif black:
-                    status = "BLACK IMAGE: close Zoom/Teams/OBS, check camera privacy (console)"
+                if elapsed >= CALIBRATION_SECONDS and len(samples) >= 3:
+                    plate = np.median(np.stack(samples), axis=0).astype(np.uint8)
+                    samples.clear()
+                    with renderer.ctx:
+                        renderer.upload_plate(plate)
+                    set_phase("ready")
+                    gate.reset(armed=True)
+                    print("[Itachi] Background ready. Step back in and join your hands at your chest to vanish.")
+                    status = "READY: hands together at chest (or V) to vanish"
 
             elif phase in ("ready", "vanished"):
                 need_check = now - last_check >= 0.085
                 if phase == "vanished" or need_check:
                     mask, dilated = segmenter(frame, ms, width, height)
+                    mask_current = True
                     if need_check:
                         last_check = now
                         pose = hands(to_mp(frame), ms, mask)
-                        if args.gesture_debug and now - last_debug > 1.0:
+                        if args.gesture_debug and (pose or now - last_debug > 1.0):
                             last_debug = now
                             print(f"[Debug] hands={hands.last_hand_count} seal={pose}")
                         if gate.update(pose, now):
-                            start_effect(phase == "vanished", frame, ms + 1)
+                            if not start_effect(phase == "vanished", frame, ms + 1, "HandSeal", mask_current):
+                                gate.reset(armed=True)
                 if phase == "ready":
                     output = frame
                     status = "READY: hands together at chest (or V) to vanish"
                 elif phase == "vanished":
-                    renderer.upload_frame(frame, mask, dilated)
-                    renderer.render_birds([])
-                    output = renderer.composite(effect.uniforms(TOTAL + 1, None, not args.static_plate, False, now)
-                                                if effect else _plate_uniforms(not args.static_plate, now))
+                    with renderer.ctx:
+                        renderer.upload_frame(frame, mask, dilated)
+                        renderer.render_birds([])
+                        output = renderer.composite(effect.uniforms(TOTAL + 1, None, not args.static_plate, False, now)
+                                                    if effect else _plate_uniforms(not args.static_plate, now))
                     status = "INVISIBLE: hands together at chest (or R) to reappear"
                 else:
                     output = frame
 
-            if phase in ("disappearing", "appearing"):
+            if not (lost or black) and phase in ("disappearing", "appearing"):
                 appearing = phase == "appearing"
-                age = now - phase_started
+                age = max(0.0, time.perf_counter() - phase_started)
                 tau = TOTAL - age * APPEAR_SPEED if appearing else age
-                mask, dilated = segmenter(frame, ms, width, height)
+                if not mask_current:
+                    mask, dilated = segmenter(frame, ms, width, height)
                 eyes = eyes_tracker(to_mp(frame), ms) if tau < BURST[1] + 0.15 else None
-                output = effect.render(tau, -1.0 if appearing else 1.0, frame, mask, dilated, eyes,
-                                       not args.static_plate, not args.no_flash, now - t_start, fps_est)
+                with renderer.ctx:
+                    output = effect.render(tau, -1.0 if appearing else 1.0, frame, mask, dilated, eyes,
+                                           not args.static_plate, args.flash, now - t_start, fps_est)
                 status = ""
                 if (appearing and tau <= 0) or (not appearing and tau >= TOTAL):
-                    phase = "ready" if appearing else "vanished"
+                    set_phase("ready" if appearing else "vanished")
                     gate.reset(armed=False)
                     if appearing:
                         output = frame
                         effect = None
+                        status = "READY: hands together at chest (or V) to vanish"
+                    else:
+                        status = "INVISIBLE: hands together at chest (or R) to reappear"
 
             if guard:
                 guard()
@@ -434,14 +508,16 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
             if key in (27, ord("q")):
                 break
             if key == ord(" "):
-                phase, phase_started, effect = "calibrating", now, None
+                set_phase("calibrating", "keyboard_space")
+                effect = None
                 samples.clear()
+                segmenter.reset()
                 sound.stop()
                 print("[Itachi] New background: step out of the frame.")
-            elif key == ord("v") and phase == "ready":
-                start_effect(False, frame, ms + 1)
-            elif key == ord("r") and phase == "vanished":
-                start_effect(True, frame, ms + 1)
+            elif key == ord("v") and phase == "ready" and not (lost or black):
+                start_effect(False, frame, ms + 1, "keyboard_v", mask_current)
+            elif key == ord("r") and phase == "vanished" and not (lost or black):
+                start_effect(True, frame, ms + 1, "keyboard_r", mask_current)
             elif key == ord("f"):
                 fullscreen = not fullscreen
                 cv2.setWindowProperty(window, cv2.WND_PROP_FULLSCREEN,

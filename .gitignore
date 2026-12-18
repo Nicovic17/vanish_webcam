@@ -1,30 +1,9 @@
+.venv310
+.venv-local
 __pycache__/
-*.py[cod]
-.pytest_cache/
-.venv/
-.venv-local/
-/models/*
-!/models/blaze_face_short_range.tflite
-*.part
-/build/
-/dist/*
-*.exe
-
-# Itachi 3D engine: generated audio cache and preview renders.
-/itachi_cam/cache/
-/itachi_cam/preview/
-/itachi_cam/models/
-
-# Keep local Markdown documents out of Git; publish only the main README.
-*.[mM][dD]
-!/README.md
-
-# Local configuration, credentials and environment files.
-/*.json
-*adminsdk*.json
-*service-account*.json
-*.pem
-*.key
-.env
-.env.*
-!.env.example
+*.pyc
+run-smooth.log
+*.log
+launch-*.out
+state.log
+proof-itachi.gif

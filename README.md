@@ -1,117 +1,85 @@
-## ☕ Buy me a coffee
+# VanishCam, English fork for Apple Silicon
 
-If you like this project and want to support it, you can buy me a coffee through [PayPal](https://paypal.me/nicovic17) or [Revolut](https://revolut.me/nicoauriemma).
+![Platform](https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-black)
+![Python](https://img.shields.io/badge/python-3.10-blue)
+![MediaPipe](https://img.shields.io/badge/mediapipe-0.10.21-orange)
+![License](https://img.shields.io/badge/license-see%20upstream-lightgrey)
 
-# VanishCam — webcam disappearance effects
+Make a hand sign, dissolve into a flock of crows, teleport, or vanish like a ninja. VanishCam reads your webcam, captures the empty room behind you, then composites you out of existence in real time.
 
-Video is processed on your computer. It is neither recorded nor sent to a server. The preview window and virtual camera show only the video and effects, without overlaid menus, instructions, or text.
+This is an English fork of [Nicovic17/vanish_webcam](https://github.com/Nicovic17/vanish_webcam), rebuilt so it actually runs on Apple Silicon Macs. Upstream is Italian and Windows-first; on an M-series Mac it crashed on webcam confirm, blinked and ghosted in Normal mode, and the Itachi crow mode never reached READY. All three are fixed here and verified live on an M4 Mac mini. The fixes are offered upstream in [PR #17](https://github.com/Nicovic17/vanish_webcam/pull/17), related to [issue #15](https://github.com/Nicovic17/vanish_webcam/issues/15).
 
-Ready-to-use Windows downloads are available in the [shop](https://nicoaauriemma.vercel.app/shop).
+## Effects
 
-Runs on **Windows** and on **macOS with Apple silicon** (M1 or later). See [macOS](#macos) for the Mac setup.
+| Mode | Trigger | What happens |
+|---|---|---|
+| Normal | V sign | You dissolve away, sparkle front, room stays |
+| Particles | V sign | You burst into particles |
+| Naruto | Hands joined | Substitution log, smoke, gone |
+| Goku | Two fingers to forehead | Instant transmission teleport |
+| Itachi | Hands together at chest | You scatter into a flock of 3D crows |
 
-## Getting started
-
-1. Windows: double-click `AVVIA_LOCALE.bat`. macOS: double-click `AVVIA_LOCALE.command` (see [macOS](#macos)).
-2. In the start menu, choose **Normal Vanish**, **Naruto Vanish**, **Particles**, **Goku**, or **Itachi Uchiha Disappear** with the mouse or keys `1` to `5`.
-3. Choose your webcam in the preview, then confirm with the button or `Enter`.
-   Goku then asks how long to hold the gesture to disappear or reappear: press
-   `Enter` for the default 1 second, or type a positive decimal such as `0.5`
-   or `0.1`. A decimal comma (`0,5`) also works. Cancel stops the launch.
-4. Step out of the camera frame for 4 seconds while the empty background is captured.
-
-**Normal Vanish:** Raise your index and middle fingers in a V sign. The dissolve starts as soon as the gesture is recognized and lasts about 3.6 seconds.
-
-**Particles:** Make the same V sign as in Normal Vanish. Your silhouette breaks into small colored fragments that drift sideways as if carried by the wind. The effect lasts about 2.1 seconds. It captures your silhouette once when the effect starts to keep the video smooth.
-
-**Goku:** After choosing the webcam, set the gesture hold time (default 1 second; decimals such as `0.5` and `0.1` are accepted). Hold your index and middle fingers straight and together against your forehead for the selected duration. Animated vertical comic-style lines run across your silhouette just before you teleport away and linger briefly afterward. To reappear, lower your hand, then repeat the gesture for the same selected duration. The return uses the reverse effect. If you break the pose, the countdown starts over. `assets/teleport.MP3` plays on both disappearance and reappearance. The terminal shows the countdown for each gesture. The `V` and `R` keys are disabled in this mode: the gesture is the only way to disappear and reappear. No text is overlaid on the video.
-
-Italiano: in modalita Goku, dopo la scelta della webcam compare una finestra
-per impostare il tempo di mantenimento del gesto per sparire o riapparire.
-Premi `Invio` per 1 secondo, oppure inserisci per esempio `0.5`, `0.1` o `0,5`.
-Il valore deve essere maggiore di zero. `Continua` conferma; `Annulla` o `ESC`
-chiudono l'avvio. Sparizione e riapparizione usano entrambe il tempo scelto.
-
-**Naruto Vanish:** Bring your palms together in front of the webcam, with your fingers side by side rather than interlaced. Keep both hands visible. As soon as the gesture is recognized, you vanish in a cloud of smoke and a wooden log appears, falls, and remains visible until you press `R`. No microphone is needed. Naruto mode uses `hand_landmarker.task` to track both hands. `assets/vanish.MP3` plays through your computer speakers when the disappearance starts, including when triggered with `V`. You can trigger it again after pressing `R`.
-
-**Itachi Uchiha Disappear (3D):** Touch both hands together in front of your chest. The Sharingan appears on your real eyes (tracked with the Face Landmarker) and turns into the Mangekyo, the scene cools with two red Tsukuyomi flashes, an ink front of feather scales spreads over your body and it bursts into a flock of real 3D crows (articulated wings, motion blur) that carry your silhouette away; 3D feathers drift down and the clean room remains. Separate your hands, then join them again to reappear: the crows converge and rebuild your body. About 5 seconds to vanish, a little faster to reappear, with synthesised sound (Sharingan, boom, wingbeats, caws). It is rendered with OpenGL by the engine in `local_app/itachi_cam/` (needs OpenGL 3.3, available on every supported Windows PC and Apple silicon Mac; `moderngl` is installed by the launcher). Keys: `V` vanish, `R` reappear, `SPACE` new background, `F` fullscreen, `H` hide the status line, `M` mute, `Q` quit. Default size 1280x720 (`--width`/`--height` to change it). Put `itachi_cam/assets/disappear.wav` and/or `appear.wav` to replace the sound.
-
-To start a mode without the menu:
-
-```powershell
-local_app\AVVIA_LOCALE.bat --mode naruto
-local_app\AVVIA_LOCALE.bat --mode normal
-local_app\AVVIA_LOCALE.bat --mode particles
-local_app\AVVIA_LOCALE.bat --mode goku
-local_app\AVVIA_LOCALE.bat --mode itachi
-```
-
-## Virtual camera and OBS
-
-If [OBS Studio](https://obsproject.com/) is installed, the app automatically tries to open **OBS Virtual Camera**. The terminal shows the device name. Use `AVVIA_VIRTUAL.bat` to require a virtual camera. Select **OBS Virtual Camera** in the app that will receive the video. OBS's virtual camera must be stopped while this app is producing its output.
-
-To use the effect in an OBS scene, run `AVVIA_OBS.bat`, add a **Window Capture** source, select **Webcam - Anteprima**, and then start the virtual camera from OBS. Alternatively, use [Unity Capture](https://github.com/schellingb/UnityCapture) as a separate virtual video source:
-
-```powershell
-local_app\AVVIA_VIRTUAL.bat --virtual-backend unitycapture
-```
-
-OBS has only one virtual camera. Do not use it as both an OBS input and output at the same time. See the [pyvirtualcam documentation](https://github.com/letmaik/pyvirtualcam#supported-virtual-cameras).
-
-## macOS
-
-Requirements: a Mac with Apple silicon (M1 or later; MediaPipe is not available for Intel Macs) and
-[Python 3.10–3.13 for macOS](https://www.python.org/downloads/macos/). Python 3.14 is not supported yet.
-
-1. Double-click `AVVIA_LOCALE.command` in Finder. The first launch creates `.venv-local/` next to the
-   script and installs the components, so it needs Internet once.
-   - If macOS says the file cannot be opened, Control-click it, choose **Open**, then **Open** again.
-   - If it is not executable (for example after downloading a ZIP), run `chmod +x *.command` in this folder.
-2. Allow the camera when macOS asks. If you denied it, enable it in **System Settings > Privacy &
-   Security > Camera** for Terminal, then start again.
-3. Everything else works as on Windows: the effect menu, the webcam choice, gestures and keys.
-
-From the Terminal you can pass the same options:
+## Quick start, macOS
 
 ```bash
-./AVVIA_LOCALE.command --mode naruto
-./AVVIA_LOCALE.command --camera 1 --width 1280 --height 720
+git clone https://github.com/hematenergi/vanish_webcam.git
+cd vanish_webcam
+./START.command
 ```
 
-Virtual camera on Mac: install [OBS Studio](https://obsproject.com/) 30 or later, click **Start Virtual
-Camera** once so macOS installs it, then stop it in OBS. The app then sends its video to **OBS Virtual
-Camera**. `AVVIA_VIRTUAL.command` requires it and `AVVIA_OBS.command` starts without it (for an OBS
-**Window Capture** of **Webcam - Anteprima**). Unity Capture exists only on Windows.
+`START.command` creates a pinned Python 3.10 venv on first run (mediapipe 0.10.21, opencv-contrib 4.10, numpy under 2), then opens the effect picker. Pick an effect, pick your webcam, click **USE THIS WEBCAM**, step out of frame for 4 seconds while the background is captured, step back in, and make the trigger sign.
 
-## Controls
+Skip the menu and launch a mode directly:
 
-- `SPACE`: capture a new background.
-- `R`: make the person reappear.
-- `V`: manually start the selected mode's effect.
-- `F`: toggle fullscreen.
-- `Q` or `ESC`: quit and release the cameras.
-
-The `V` and `R` keys are disabled in Goku mode.
-
-You can change the camera, resolution, and maximum virtual-output FPS:
-
-```powershell
-local_app\AVVIA_LOCALE.bat --camera 1 --width 1280 --height 720 --fps 30
+```bash
+.venv310/bin/python -u vanish_cam.py --mode itachi --camera 0
+.venv310/bin/python -u vanish_cam.py --mode normal --camera 0
 ```
 
-To troubleshoot gesture recognition without adding text to the video, pass `--gesture-debug`. Diagnostic information appears only in the terminal.
+## Keys
 
-## Visual assets
+| Key | Action |
+|---|---|
+| `SPACE` | Reset background, recalibrate |
+| `V` | Vanish now, no gesture needed |
+| `R` | Reappear |
+| `F` | Fullscreen |
+| `Q` | Quit |
 
-The [wooden log](assets/substitution_log.png) is an original illustration generated with ImageGen using the supplied image as a visual reference. Smoke is drawn in real time by `naruto_effect.py` so it follows the person's position and scales with the video. We also considered a [CC0 smoke sprite sheet](https://opengameart.org/content/smoke-sprite-sheet), but the procedural animation adapts better to dynamic positioning without an additional asset.
+The same hints stay on screen while the app runs, with live mode, fps, phase, and gesture score in Normal mode.
 
-Goku mode uses the [MediaPipe BlazeFace short-range model](https://github.com/google-ai-edge/mediapipe/blob/master/mediapipe/tasks/web/vision/README.md) to estimate the forehead position and `hand_landmarker.task` to track the fingers. The teleport's visual trace is drawn in code, without anime frames.
+## Use it in Google Meet, Zoom, Teams
 
-## Copyright
+VanishCam sends its output to a virtual camera. On macOS that means OBS Virtual Camera:
 
-Copyright © 2026 Nicola Auriemma. All rights reserved.
+1. Install [OBS](https://obsproject.com) and approve its camera extension in System Settings when macOS asks.
+2. Start VanishCam with the OBS backend:
 
-The source code, effects, artwork and sounds in this repository may not be copied,
-redistributed, sold or used in other products without written permission from the author.
-Third-party components (MediaPipe models, OpenCV, pygame, moderngl and the other
-libraries listed in `requirements.txt`) remain under their respective licenses.
+```bash
+.venv310/bin/python -u vanish_cam.py --mode itachi --camera 0 --virtual-camera --virtual-backend obs
+```
+
+3. In Meet, Zoom, or Teams, choose **OBS Virtual Camera** as your camera.
+
+Use a physical webcam as VanishCam input. Never feed OBS Virtual Camera back into VanishCam, that is a feedback loop. Photo Booth generally only lists physical cameras, so record locally instead of expecting the virtual camera there.
+
+## What was broken on Apple Silicon, and the fix
+
+**Crash on webcam confirm.** mediapipe 1.0.1 aborts in `graph_service.h`, Metal service unavailable, when creating hand, gesture, and face graphs, even with CPU delegate on the segmenter. Fix: pin mediapipe 0.10.21, opencv-contrib 4.10, numpy under 2, force CPU delegate on every `BaseOptions`. Every mode creates its tasks cleanly.
+
+**Normal mode blink and ghost.** The person mask refreshed at 20 Hz against 30 fps frames, so alternate frames composited a stale mask that bit chunks out of the moving body. Fix: segment every frame, the model costs about 2 ms, temporal smoothing only where the picture is static, smoothstep mask curve, exposure match plus a 0.35 s crossfade at the trigger so the room does not pop, and background capture that samples the last 1.2 s using only frames after the last movement, so a person still leaving frame is not baked into the plate. Measured headless: mask age 16.5 ms to 0, blink pixels 8,144 to 1,556 per frame in fast motion, visible ghost 122 to 4 px.
+
+**Itachi crow mode never worked.** Stale frames and a stuck failed flag in the frame grabber, black-frame detection too coarse, chest-seal geometry so strict every log sample was `seal=False`, a built-in red strobe, shader double-mix ghosting the silhouette, GL context not rebound after MediaPipe, and stdout buffering hiding the READY line. All fixed, with phase logging to `state.log` so calibrating, ready, disappearing, vanished, and appearing are visible from outside the window. Silhouette ghost error 9.41 to 0.20, strobe peak 112 to 6.4 in the render proof.
+
+Full reports and proof sheets live in the repo: `REPORT.md`, `REPORT-ITACHI.md`, `proof-itachi-sheet.png`.
+
+## Troubleshooting
+
+- **Effect never triggers.** Watch the status line. It must say READY first. If calibration stalls, step fully out of frame, keep the background still, or press `SPACE` to recalibrate. `V` triggers vanish manually and isolates gesture problems from renderer problems.
+- **Ghost outline after vanishing.** Your background plate caught you in it. Press `SPACE`, step out for the full 4 seconds, step back in.
+- **Blink at the body edge.** More light helps the segmenter. Low light can drop the camera to 15 fps by itself, no code fixes that.
+- **Black image.** Close Zoom, Teams, and OBS previews holding the camera, check macOS camera privacy permission for Terminal.
+
+## Credits
+
+Original project, effects, and models: [Nicovic17/vanish_webcam](https://github.com/Nicovic17/vanish_webcam). This fork adds the English UI, the Apple Silicon fixes above, on-screen key hints, and phase logging. If upstream merges the fixes, use upstream.

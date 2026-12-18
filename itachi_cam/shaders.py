@@ -200,6 +200,7 @@ uniform sampler2D u_cam;       // live frame (BGR)
 uniform sampler2D u_plate;     // clean plate (BGR)
 uniform sampler2D u_mask;      // r: live person mask, g: dilated mask
 uniform float u_live_plate;
+uniform vec3 u_plate_gain;
 uniform sampler2D u_release;   // seconds at which each pixel turns into crows
 uniform sampler2D u_birds;     // premultiplied crow + feather layer
 uniform sampler2D u_noise;     // tiling noise (r: fbm, g: streaks)
@@ -274,17 +275,16 @@ vec4 sharingan(vec2 p, float morph, float spin) {
 
 void main() {
     vec2 uv = v_uv;
-    // Slight zoom so the burst shake never reveals the frame edge.
-    uv = (uv - 0.5) * (1.0 - 0.02 * step(0.0001, abs(u_shake_x) + abs(u_shake_y))) + 0.5;
+    // Zoom continuously with the shake so there is no one-frame jump.
+    uv = (uv - 0.5) * (1.0 - 2.0 * (abs(u_shake_x) + abs(u_shake_y))) + 0.5;
     uv += vec2(u_shake_x, u_shake_y);
     vec2 px = uv * u_res;
 
     vec3 live = cam(uv);
     vec2 mm = texture(u_mask, uv).rg;
     float m = mm.r;
-    // Clean plate: live video wherever the person is not, so the room keeps
-    // its real noise and lighting; the captured background fills the person.
-    vec3 plate = mix(live, texture(u_plate, uv).bgr, u_live_plate > 0.5 ? mm.g : 1.0);
+    vec3 plate = texture(u_plate, uv).bgr;
+    if (u_live_plate > 0.5) plate *= u_plate_gain;
     float rel = texture(u_release, uv).r;
     vec4 nz = texture(u_noise, uv * vec2(u_res.x / u_res.y, 1.0) * 2.2);
     float d = rel - u_tau + (nz.r - 0.5) * 0.10;
@@ -306,11 +306,15 @@ void main() {
     plumage += vec3(0.05, 0.065, 0.15) * sheenv * 0.8;
     plumage *= 1.0 - scallop * 0.35;
     vec3 body = mix(live, plumage, spread * 0.96);
-    float keep = smoothstep(0.0, 0.05, d);
+    float keep = smoothstep(0.0, 0.12, d);
     // Torn edge: thin bright-dark rim where the tissue breaks apart.
-    float rim = (1.0 - smoothstep(0.0, 0.05, abs(d - 0.02))) * step(0.3, m);
+    float rim = (1.0 - smoothstep(0.0, 0.08, abs(d - 0.04))) * smoothstep(0.2, 0.6, m);
     body = mix(body, vec3(0.0), rim * 0.6);
-    vec3 color = mix(plate, body, m * keep);
+    // Keep the live camera intact until the release front arrives. Remove the
+    // person with the conservative mask once, including its uncertain edges.
+    float removal = (1.0 - keep) * mm.g;
+    vec3 color = u_live_plate > 0.5 ? mix(mix(live, body, m * keep), plate, removal)
+                                    : mix(plate, body, m * keep);
 
     // Sharingan on the real eyes, clipped by the eyelids, with a red bloom.
     if (u_eye_on > 0.001) {
@@ -369,7 +373,7 @@ void main() {
 
     // Film grain keeps the CG layer married to webcam noise.
     float grain = fract(sin(dot(px + u_time * 61.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
-    color += grain * 0.022 * (0.4 + g);
+    color += grain * 0.022 * g;
     f_color = vec4(clamp(color, 0.0, 1.0).bgr, 1.0);
 }
 """
