@@ -3,3 +3,7 @@
 __pycache__/
 *.pyc
 run-smooth.log
+*.log
+launch-*.out
+state.log
+proof-itachi.gif

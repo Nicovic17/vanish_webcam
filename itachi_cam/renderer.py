@@ -161,6 +161,9 @@ class Renderer:
                            ("u_birds", 4), ("u_noise", 5)):
             self.comp_prog[name].value = unit
         self.comp_prog["u_res"].value = (float(width), float(height))
+        self.comp_prog["u_plate_gain"].value = (1.0, 1.0, 1.0)
+        self.plate_small = None
+        self.plate_gain = None
         self.accum_prog["u_tex"].value = 0
 
     # ------------------------------------------------------------------ inputs
@@ -176,6 +179,8 @@ class Renderer:
     def upload_plate(self, plate_bgr: np.ndarray) -> None:
         self.plate_tex.write(np.ascontiguousarray(plate_bgr).tobytes())
         small = cv2.resize(plate_bgr, (96, 54), interpolation=cv2.INTER_AREA)
+        self.plate_small = small.astype(np.float32)
+        self.plate_gain = None
         small = cv2.GaussianBlur(small, (0, 0), 3)
         self.env_tex.write(np.ascontiguousarray(small[:, :, ::-1]).tobytes())
         f = plate_bgr.astype(np.float32) / 255.0
@@ -186,6 +191,18 @@ class Renderer:
         self.cam_tex.write(np.ascontiguousarray(frame_bgr).tobytes())
         packed = np.dstack((np.clip(mask, 0, 1), np.clip(dilated, 0, 1)))
         self.mask_tex.write(np.ascontiguousarray((packed * 255).astype(np.uint8)).tobytes())
+        # Auto-exposure and white balance may change when a person steps in.
+        # Match the clean plate from room pixels away from the moving silhouette.
+        if self.plate_small is not None:
+            live = cv2.resize(frame_bgr, (96, 54), interpolation=cv2.INTER_AREA).astype(np.float32)
+            near = cv2.resize(dilated, (96, 54), interpolation=cv2.INTER_AREA)
+            near = cv2.dilate(near, np.ones((5, 5), np.uint8))
+            usable = (near < 0.02) & (self.plate_small.min(axis=2) > 24) & (live.max(axis=2) < 245)
+            if usable.sum() >= 500:
+                gain = np.clip(np.median(live[usable] / self.plate_small[usable], axis=0), 0.8, 1.25)
+                self.plate_gain = gain if self.plate_gain is None else 0.85 * self.plate_gain + 0.15 * gain
+            gain = self.plate_gain if self.plate_gain is not None else np.ones(3)
+            self.comp_prog["u_plate_gain"].value = tuple(float(v) for v in gain[::-1])
 
     def upload_release(self, release: np.ndarray) -> None:
         self.release_tex.write(np.ascontiguousarray(release.astype(np.float32)).tobytes())
@@ -250,6 +267,9 @@ class Renderer:
                     member.value = value
         self.comp_vao.render(moderngl.TRIANGLE_STRIP)
         data = self.out_fbo.read(components=3, alignment=1)
+        error = ctx.error
+        if error != "GL_NO_ERROR":
+            raise RuntimeError(f"Itachi rendering failed: {error}")
         return np.frombuffer(data, np.uint8).reshape(self.height, self.width, 3)
 
     def close(self) -> None:

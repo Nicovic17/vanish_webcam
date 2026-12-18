@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from dataclasses import dataclass, replace
 from contextlib import ExitStack
 from pathlib import Path
@@ -100,9 +101,25 @@ MODEL_URLS = {
 }
 
 CALIBRATION_SECONDS = 4.0
-BACKGROUND_SAMPLE_SECONDS = 0.55
-VANISH_SECONDS = 3.6
+# Background capture: median over the tail of the calibration, restricted to the
+# still part of it. Anything that moves in the window is waited out (bounded).
+BACKGROUND_SAMPLE_SECONDS = 1.2
+BACKGROUND_MAX_SAMPLES = 40
+BACKGROUND_STILL_SECONDS = 0.5
+BACKGROUND_MAX_EXTRA_SECONDS = 3.0
+BACKGROUND_MOTION_LEVEL = 12      # grey-level change of an 8x8 block that counts as motion
+BACKGROUND_MOTION_FRACTION = 0.002  # share of blocks that must change to call it movement
+VANISH_SECONDS = 4.5
 GESTURE_INTERVAL_SECONDS = 0.14
+
+# Silhouette: segment every frame while dissolving (the model costs ~2 ms), so the
+# mask is never older than the frame it is composited onto.
+MASK_REFRESH_SECONDS = 0.0
+MASK_BLUR_SIGMA = 2.0
+MASK_LOW, MASK_HIGH = 0.12, 0.70    # confidence range -> alpha 0..1 (over-coverage is cheap, bites are not)
+MASK_STILL_WEIGHT = 0.25            # weight of the fresh mask where the picture is static
+DISSOLVE_BAND = 0.045                # half width of the semi-transparent dissolve front
+LEAD_IN_SECONDS = 0.35              # live feed -> stored background crossfade at trigger
 
 
 @dataclass
@@ -111,6 +128,10 @@ class AppState:
     calibration_started: float = 0.0
     vanish_started: float | None = None
     last_gesture_check: float = 0.0
+    last_frame_at: float = 0.0
+    fps_ema: float = 0.0
+    gesture_label: str = '-'
+    phase_logged: str = ''
     fullscreen: bool = False
 
 
@@ -548,6 +569,14 @@ def make_dissolve_fields(height: int, width: int) -> tuple[np.ndarray, np.ndarra
     return np.clip(field, 0.0, 1.0), fine_noise
 
 
+def refine_mask(raw: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Model confidence -> alpha at frame size. Pushes mid-range confidence to 0/1
+    so a body that hovers around 0.5 does not turn semi-transparent and flicker."""
+    resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_LINEAR)
+    resized = cv2.GaussianBlur(resized, (0, 0), sigmaX=MASK_BLUR_SIGMA, sigmaY=MASK_BLUR_SIGMA)
+    return smoothstep(MASK_LOW, MASK_HIGH, resized)
+
+
 def person_mask(
     segmenter: vision.ImageSegmenter,
     image: mp.Image,
@@ -559,9 +588,113 @@ def person_mask(
     if not result.confidence_masks:
         return np.zeros((height, width), dtype=np.float32)
     raw = np.squeeze(result.confidence_masks[0].numpy_view()).astype(np.float32)
-    resized = cv2.resize(raw, (width, height), interpolation=cv2.INTER_LINEAR)
-    resized = cv2.GaussianBlur(resized, (0, 0), sigmaX=3.0, sigmaY=3.0)
-    return np.clip((resized - 0.08) / 0.75, 0.0, 1.0)
+    return refine_mask(raw, width, height)
+
+
+class MaskTracker:
+    """Temporal smoothing that only acts where the picture is static.
+
+    The mask is composited onto the live frame, so a mask that lags a moving body
+    bites chunks out of it. Where nothing moves the model only flickers, so there
+    the fresh mask is averaged with the previous one; where pixels change the
+    fresh mask is taken as is."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.mask: np.ndarray | None = None
+        self._small: np.ndarray | None = None
+
+    def update(self, fresh: np.ndarray, frame: np.ndarray) -> np.ndarray:
+        height, width = fresh.shape
+        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                           (max(1, width // 8), max(1, height // 8)), interpolation=cv2.INTER_AREA)
+        previous, previous_small = self.mask, self._small
+        self._small = small
+        if (previous is None or previous.shape != fresh.shape
+                or previous_small is None or previous_small.shape != small.shape):
+            self.mask = fresh
+            return fresh
+        moving = cv2.dilate(cv2.absdiff(small, previous_small), np.ones((5, 5), np.uint8))
+        weight = np.clip((moving.astype(np.float32) - 4.0) / 10.0, 0.0, 1.0)
+        weight = MASK_STILL_WEIGHT + (1.0 - MASK_STILL_WEIGHT) * weight
+        weight = cv2.resize(weight, (width, height), interpolation=cv2.INTER_LINEAR)
+        self.mask = previous + weight * (fresh - previous)
+        return self.mask
+
+
+def match_exposure(background: np.ndarray, frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Scale the stored background to the live exposure.
+
+    Camera auto exposure/white balance moves when a person steps in, so the
+    calibration image no longer matches the live feed and the output jumps when
+    the dissolve starts. Gains come from pixels far from the person, per channel."""
+    step = 4
+    near = cv2.dilate((mask[::step, ::step] > 0.02).astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    bg_small = background[::step, ::step].astype(np.float32)
+    live_small = frame[::step, ::step].astype(np.float32)
+    usable = (~near) & (bg_small.min(axis=2) > 24) & (live_small.max(axis=2) < 245)
+    if usable.sum() < 500 or usable.mean() < 0.10:
+        return background
+    gains = np.array([float(np.median(live_small[:, :, c][usable] / bg_small[:, :, c][usable]))
+                      for c in range(3)])
+    gains = np.clip(gains, 0.8, 1.25)
+    if np.abs(gains - 1.0).max() < 0.01:
+        return background
+    return cv2.multiply(background, (*gains.tolist(), 0.0), dtype=cv2.CV_8U)
+
+
+class BackgroundCapture:
+    """Collect calibration frames; build the median from a still scene.
+
+    Frames whose picture changed (somebody still walking out, a door, a hand) end
+    the "still" run. The background is built only from the frames after the last
+    movement, so a body that is still leaving cannot bake into it."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.items: deque = deque(maxlen=BACKGROUND_MAX_SAMPLES)  # (time, frame, moved)
+        self._small: np.ndarray | None = None
+
+    def add(self, when: float, frame: np.ndarray) -> None:
+        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                           (max(1, frame.shape[1] // 8), max(1, frame.shape[0] // 8)),
+                           interpolation=cv2.INTER_AREA)
+        moved = False
+        if self._small is not None and self._small.shape == small.shape:
+            changed = cv2.absdiff(small, self._small) > BACKGROUND_MOTION_LEVEL
+            moved = float(changed.mean()) > BACKGROUND_MOTION_FRACTION
+        self._small = small
+        self.items.append((when, frame.copy(), moved))
+
+    def _still_run(self) -> list:
+        run: list = []
+        for item in self.items:
+            run = [] if item[2] else run + [item]
+        return run
+
+    def is_moving(self) -> bool:
+        return any(item[2] for item in self.items)
+
+    def ready(self, overtime: float) -> bool:
+        """``overtime`` = seconds since the nominal end of calibration."""
+        if not self.items:
+            return True
+        if not self.is_moving():
+            return True
+        run = self._still_run()
+        still = run[-1][0] - run[0][0] if len(run) > 1 else 0.0
+        return still >= BACKGROUND_STILL_SECONDS or overtime >= BACKGROUND_MAX_EXTRA_SECONDS
+
+    def build(self) -> np.ndarray | None:
+        run = self._still_run()
+        frames = [item[1] for item in (run if len(run) >= 3 else self.items)]
+        if not frames:
+            return None
+        return np.median(np.stack(frames, axis=0), axis=0).astype(np.uint8)
 
 
 def alpha_composite(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -579,15 +712,18 @@ def apply_dissolve(
     progress: float,
     field: np.ndarray,
     sparkle_noise: np.ndarray,
+    live_blend: float = 0.0,
 ) -> np.ndarray:
+    """``live_blend`` (1 -> 0) fades from the raw live feed into the stored
+    background during the first moments, so the trigger frame does not pop."""
     if progress <= 0.002:
-        return alpha_composite(frame, background, mask)
+        return _blend_live(alpha_composite(frame, background, mask), frame, live_blend)
     if progress >= 0.999:
         return background.copy()
 
     points = cv2.findNonZero((mask > 0.01).astype(np.uint8))
     if points is None:
-        return background.copy()
+        return _blend_live(background.copy(), frame, live_blend)
     x, y, width, height = cv2.boundingRect(points)
     left, top = max(0, x - 18), max(0, y - 18)
     right = min(mask.shape[1], x + width + 18)
@@ -597,14 +733,16 @@ def apply_dissolve(
     field = field[area]
     sparkle_noise = sparkle_noise[area]
     eased = ease_in_out_cubic(progress)
-    survival = smoothstep(eased - 0.09, eased + 0.09, field)
+    survival = smoothstep(eased - DISSOLVE_BAND, eased + DISSOLVE_BAND, field)
     alpha = mask * survival
     output = alpha_composite(frame[area], background[area], alpha)
+    # Sparkles on the dissolve front. Every term is continuous, so a mask value
+    # hovering near a threshold cannot switch a sparkle on and off between frames.
     edge = (
-        (np.abs(field - eased) < 0.018)
-        & (mask > 0.48)
-        & (sparkle_noise > 0.54)
-    ).astype(np.float32)
+        np.clip(1.0 - np.abs(field - eased) / 0.022, 0.0, 1.0)
+        * smoothstep(0.35, 0.60, mask)
+        * smoothstep(0.50, 0.58, sparkle_noise)
+    )
     glow = cv2.GaussianBlur(edge, (0, 0), sigmaX=5.0, sigmaY=5.0)
     glow = np.clip(glow * 5.0 + edge, 0.0, 1.0)[:, :, None]
     cyan = np.full_like(output, (255, 228, 92), dtype=np.uint8)
@@ -616,7 +754,13 @@ def apply_dissolve(
     ).astype(np.uint8)
     canvas = background.copy()
     canvas[area] = result
-    return canvas
+    return _blend_live(canvas, frame, live_blend)
+
+
+def _blend_live(canvas: np.ndarray, frame: np.ndarray, live_blend: float) -> np.ndarray:
+    if live_blend <= 0.004:
+        return canvas
+    return cv2.addWeighted(canvas, 1.0 - live_blend, frame, live_blend, 0.0)
 
 
 def victory_landmark_score(points: np.ndarray) -> float:
@@ -685,7 +829,7 @@ def classify_gesture_result(
             return "Victory", score
     for categories in result.gestures:
         for category in categories:
-            if category.category_name == "Victory" and category.score >= 0.62:
+            if category.category_name == "Victory" and category.score >= 0.45:
                 return "Victory", float(category.score)
     if result.hand_landmarks or result.hand_world_landmarks:
         return "Hand_Detected", 0.0
@@ -837,7 +981,7 @@ def recognize_gesture(
 
 def start_vanish_on_gesture(state: AppState, name: str, score: float, now: float) -> bool:
     """Avvia la dissolvenza al primo riconoscimento affidabile della V."""
-    if state.phase == "ready" and name == "Victory" and score >= 0.62:
+    if state.phase == "ready" and name == "Victory" and score >= 0.45:
         state.phase = "vanishing"
         state.vanish_started = now
         return True
@@ -983,7 +1127,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
         set_fullscreen(True)
 
     background: np.ndarray | None = None
-    background_samples: list[np.ndarray] = []
+    background_capture = BackgroundCapture()
+    calibration_waiting = False
+    effect_background: np.ndarray | None = None
+    mask_tracker = MaskTracker()
     last_mask: np.ndarray | None = None
     last_mask_at = float("-inf")
     dissolve_field: np.ndarray | None = None
@@ -1075,16 +1222,20 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     print(f"[Webcam] Capturing background: {remaining} seconds.")
                     calibration_remaining = remaining
                 if elapsed >= CALIBRATION_SECONDS - BACKGROUND_SAMPLE_SECONDS:
-                    background_samples.append(camera_frame.copy())
+                    background_capture.add(now, camera_frame)
                 if elapsed >= CALIBRATION_SECONDS:
-                    if background_samples:
-                        stack = np.stack(background_samples[-18:], axis=0)
-                        background = np.median(stack, axis=0).astype(np.uint8)
-                    else:
-                        background = camera_frame.copy()
-                    background_samples.clear()
-                    state.phase = "ready"
-                    print("[Webcam] Background ready. You can step back into frame.")
+                    if background_capture.ready(elapsed - CALIBRATION_SECONDS):
+                        background = background_capture.build()
+                        if background is None:
+                            background = camera_frame.copy()
+                        background_capture.reset()
+                        calibration_waiting = False
+                        state.phase = "ready"
+                        print("[Webcam] Background ready. You can step back into frame.")
+                    elif not calibration_waiting:
+                        calibration_waiting = True
+                        print("[Webcam] Movement in the background capture: "
+                              "hold still / stay out of frame...")
                 display = camera_frame
 
             elif background is None:
@@ -1121,6 +1272,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                     if mode != "naruto":
                         name, score = recognize_gesture(recognizer, mp_image, elapsed_ms)
+                        state.gesture_label = f'{name} {score:.2f}'
                         if args.gesture_debug and now - last_gesture_report >= 1.0:
                             print(
                                 f"[Gesto] {name}, valore={score:.2f}, "
@@ -1139,10 +1291,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                             vanish_sound.play()
 
                 if state.phase in ("vanishing", "naruto_vanishing"):
-                    # Normal tracks the silhouette at 20 Hz. Particles captures
+                    # Normal tracks the silhouette every frame. Particles captures
                     # it once; Naruto needs it only while the person is visible.
                     needs_mask = (
-                        (mode == "normal" and (mask is None or now - last_mask_at >= 0.05))
+                        (mode == "normal" and (mask is None or now - last_mask_at >= MASK_REFRESH_SECONDS))
                         or (mode == "particles" and particle_effect is None)
                         or (mode == "naruto" and (log_anchor is None or now - state.vanish_started < 0.13))
                     )
@@ -1151,7 +1303,12 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                             rgb = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2RGB)
                             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                         new_mask = person_mask(segmenter, mp_image, elapsed_ms, width, height)
-                        mask = new_mask if last_mask is None or last_mask.shape != new_mask.shape else np.clip(0.55 * new_mask + 0.45 * last_mask, 0.0, 1.0)
+                        if mode == "normal":
+                            mask = mask_tracker.update(new_mask, camera_frame)
+                        elif last_mask is None or last_mask.shape != new_mask.shape:
+                            mask = new_mask
+                        else:
+                            mask = np.clip(0.55 * new_mask + 0.45 * last_mask, 0.0, 1.0)
                         last_mask = mask
                         last_mask_at = now
                     if mode == "naruto" and log_anchor is None:
@@ -1177,14 +1334,20 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     display = camera_frame
                 else:
                     progress = 0.0
+                    live_blend = 0.0
                     if state.phase == "vanishing" and state.vanish_started is not None:
-                        progress = min(
-                            1.0, (time.perf_counter() - state.vanish_started) / VANISH_SECONDS
-                        )
+                        age = time.perf_counter() - state.vanish_started
+                        raw_progress = min(1.0, age / VANISH_SECONDS)
+                        progress = raw_progress * raw_progress * (3.0 - 2.0 * raw_progress)
+                        lead = min(1.0, max(0.0, age / LEAD_IN_SECONDS))
+                        live_blend = 1.0 - lead * lead * (3.0 - 2.0 * lead)
                         if progress >= 1.0:
                             state.phase = "vanished"
+                    if effect_background is None:
+                        effect_background = match_exposure(background, camera_frame, mask)
                     display = apply_dissolve(
-                        camera_frame, background, mask, progress, dissolve_field, sparkle_noise
+                        camera_frame, effect_background, mask, progress, dissolve_field,
+                        sparkle_noise, live_blend,
                     )
                     if state.phase == "vanished":
                         vanished_frame = display
@@ -1193,6 +1356,15 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                 guard()
             if virtual_camera is not None:
                 send_virtual_frame(virtual_camera, display)
+            if state.phase != state.phase_logged:
+                state.phase_logged = state.phase
+                with open('/Users/danyarkham/muse/lab/vanishcam-en/state.log','a') as fh:
+                    fh.write(f"{time.strftime('%H:%M:%S')} mode={mode} phase={state.phase} gesture={state.gesture_label}\n")
+            fps_now = 1.0 / max(1e-6, time.perf_counter() - state.last_frame_at) if state.last_frame_at else 0.0
+            state.last_frame_at = time.perf_counter()
+            state.fps_ema = fps_now if not state.fps_ema else 0.9 * state.fps_ema + 0.1 * fps_now
+            cv2.putText(display, f"{mode} {state.fps_ema:.0f} fps {state.phase} {state.gesture_label}", (12, 24),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2, cv2.LINE_AA)
             cv2.imshow(WINDOW_NAME, display)
 
             key = cv2.waitKey(1) & 0xFF
@@ -1205,13 +1377,16 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                 log_anchor = None
                 last_mask = None
                 last_mask_at = float("-inf")
+                mask_tracker.reset()
+                effect_background = None
                 vanished_frame = None
                 particle_effect = None
                 goku_effect = None
                 if goku_gate is not None:
                     goku_gate.reset()
                     goku_countdown_remaining = None
-                background_samples.clear()
+                background_capture.reset()
+                calibration_waiting = False
                 calibration_remaining = None
                 print("[Webcam] Step out of frame for 4 seconds: capturing new background.")
             elif key == ord("r"):
@@ -1222,6 +1397,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     log_anchor = None
                     last_mask = None
                     last_mask_at = float("-inf")
+                    mask_tracker.reset()
+                    effect_background = None
                     particle_effect = None
             elif key == ord("v") and background is not None and mode != "goku":
                 state.phase = "naruto_vanishing" if mode == "naruto" else "vanishing"
@@ -1231,6 +1408,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     log_anchor = None
                 vanished_frame = None
                 particle_effect = None
+                last_mask = None
+                last_mask_at = float("-inf")
+                mask_tracker.reset()
+                effect_background = None
             elif key == ord("f"):
                 state.fullscreen = not state.fullscreen
                 set_fullscreen(state.fullscreen)

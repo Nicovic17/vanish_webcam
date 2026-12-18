@@ -84,6 +84,7 @@ def main() -> None:
     ap.add_argument("--fps", type=float, default=30)
     ap.add_argument("--quality", default="high", choices=QUALITY)
     ap.add_argument("--appear", action="store_true")
+    ap.add_argument("--flash", action="store_true", help="Enable the optional red Tsukuyomi strobe")
     ap.add_argument("--out", default=str(HERE / "preview"))
     ap.add_argument("--sheet-times", default="0.2,0.62,0.95,1.15,1.35,1.6,1.9,2.4,3.2,4.2")
     ap.add_argument("--seed", type=int, default=7)
@@ -113,13 +114,13 @@ def main() -> None:
         if i < 0:
             img = frame if not args.appear else plate
         else:
-            img = fx.render(tau, direction, frame, mask, dil, eyes, True, True, age, args.fps)
+            img = fx.render(tau, direction, frame, mask, dil, eyes, True, args.flash, age, args.fps)
         timings.append(time.perf_counter() - t0)
         writer.write(img)
     writer.release()
     tiles = []
     for t in [float(v) for v in args.sheet_times.split(",")]:
-        img = fx.render(t, direction, frame, mask, dil, eyes, True, True, t, args.fps)
+        img = fx.render(t, direction, frame, mask, dil, eyes, True, args.flash, t, args.fps)
         img = img.copy()
         cv2.putText(img, f"t={t:.2f}", (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 255), 3)
         cv2.imwrite(str(out / f"frame_{t:.2f}.png"), img)
