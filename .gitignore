@@ -1,0 +1,5 @@
+.venv310
+.venv-local
+__pycache__/
+*.pyc
+run-smooth.log

@@ -1,0 +1,7 @@
+mediapipe==1.0.1
+opencv-contrib-python>=4.14,<6
+numpy>=2.0,<3
+pyvirtualcam>=0.15,<1
+pygame>=2.6,<3
+moderngl>=5.10,<6
+pygrabber>=0.2,<1; sys_platform == "win32"

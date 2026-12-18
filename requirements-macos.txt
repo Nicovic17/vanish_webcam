@@ -1,0 +1,6 @@
+mediapipe==0.10.21
+opencv-contrib-python==4.10.0.84
+numpy>=1.26,<2
+pyvirtualcam>=0.15,<1
+pygame>=2.6,<3
+moderngl>=5.10,<6
