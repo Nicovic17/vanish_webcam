@@ -1365,6 +1365,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
             state.fps_ema = fps_now if not state.fps_ema else 0.9 * state.fps_ema + 0.1 * fps_now
             cv2.putText(display, f"{mode} {state.fps_ema:.0f} fps {state.phase} {state.gesture_label}", (12, 24),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2, cv2.LINE_AA)
+            cv2.putText(display, "SPACE reset background   V vanish   R reappear   F fullscreen   Q quit",
+                        (12, display.shape[0] - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (140, 255, 170), 2, cv2.LINE_AA)
             cv2.imshow(WINDOW_NAME, display)
 
             key = cv2.waitKey(1) & 0xFF

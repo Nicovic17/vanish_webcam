@@ -278,6 +278,10 @@ def hud(img: np.ndarray, text: str, color=(220, 220, 230)) -> np.ndarray:
     thick = max(1, round(scale * 2))
     cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
     cv2.putText(out, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
+    hint = "SPACE reset background   V vanish   R reappear   F fullscreen   Q quit"
+    horg = (org[0], int(30 * scale / 0.8))
+    cv2.putText(out, hint, horg, cv2.FONT_HERSHEY_SIMPLEX, scale * 0.8, (0, 0, 0), thick + 3, cv2.LINE_AA)
+    cv2.putText(out, hint, horg, cv2.FONT_HERSHEY_SIMPLEX, scale * 0.8, (140, 255, 170), thick, cv2.LINE_AA)
     return out
 
 
