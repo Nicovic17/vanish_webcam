@@ -27,6 +27,11 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 try:
+    from .blending import blend
+except ImportError:
+    from blending import blend
+
+try:
     from .goku_settings import choose_goku_delay
     from .goku_effect import (
         GokuGestureGate, GokuPoseRecognizer, GokuTeleport, HOLD_SECONDS,
@@ -529,6 +534,13 @@ def create_tasks(mode: str = "normal") -> tuple[
     return segmenter, wrapper_class(primary, alternate)
 
 
+def median_background(samples: list[np.ndarray]) -> np.ndarray:
+    """Per-pixel median: people walking through the samples do not stay."""
+    if len(samples) == 1:
+        return samples[0]
+    return np.median(np.stack(samples, axis=0), axis=0).astype(np.uint8)
+
+
 def smoothstep(edge0: float, edge1: float, values: np.ndarray) -> np.ndarray:
     values = np.clip((values - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
     return values * values * (3.0 - 2.0 * values)
@@ -574,11 +586,7 @@ def person_mask(
 
 
 def alpha_composite(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-    alpha_3 = alpha[:, :, None]
-    return (
-        person.astype(np.float32) * alpha_3
-        + background.astype(np.float32) * (1.0 - alpha_3)
-    ).astype(np.uint8)
+    return blend(person, background, alpha)
 
 
 def apply_dissolve(
@@ -615,14 +623,9 @@ def apply_dissolve(
         & (sparkle_noise > 0.54)
     ).astype(np.float32)
     glow = cv2.GaussianBlur(edge, (0, 0), sigmaX=5.0, sigmaY=5.0)
-    glow = np.clip(glow * 5.0 + edge, 0.0, 1.0)[:, :, None]
+    glow = np.clip(glow * 5.0 + edge, 0.0, 1.0)
     cyan = np.full_like(output, (255, 228, 92), dtype=np.uint8)
-    result = np.clip(
-        output.astype(np.float32) * (1.0 - glow * 0.8)
-        + cyan.astype(np.float32) * glow * 0.8,
-        0,
-        255,
-    ).astype(np.uint8)
+    result = blend(cyan, output, glow * 0.8)
     canvas = background.copy()
     canvas[area] = result
     return canvas
@@ -975,6 +978,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
     capture.set(cv2.CAP_PROP_FPS, args.fps)
     segmenter, recognizer = create_tasks(mode)
     resources.callback(segmenter.close)
+    # The first segmentation is ~4x slower (19 ms vs 5 ms): pay it now, not
+    # on the frame where the effect starts. Real frames use timestamps > 0.
+    segmenter.segment_for_video(
+        mp.Image(image_format=mp.ImageFormat.SRGB, data=np.zeros((64, 64, 3), np.uint8)), 0)
     resources.callback(recognizer.close)
     # Registered after the recognizer, so it stops (and finishes any running
     # check) before the recognizer is closed.
@@ -1000,6 +1007,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
 
     background: np.ndarray | None = None
     background_samples: list[np.ndarray] = []
+    background_worker = GestureWorker(threaded=GESTURE_THREAD)
+    resources.callback(background_worker.close)
+    background_pending = False
+    calibration_id = 0
     last_mask: np.ndarray | None = None
     last_mask_at = float("-inf")
     dissolve_field: np.ndarray | None = None
@@ -1111,17 +1122,23 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                 if remaining != calibration_remaining:
                     print(f"[Webcam] Capturing background: {remaining} seconds.")
                     calibration_remaining = remaining
-                if elapsed >= CALIBRATION_SECONDS - BACKGROUND_SAMPLE_SECONDS:
+                if (elapsed >= CALIBRATION_SECONDS - BACKGROUND_SAMPLE_SECONDS
+                        and not background_pending):
                     background_samples.append(camera_frame.copy())
-                if elapsed >= CALIBRATION_SECONDS:
-                    if background_samples:
-                        stack = np.stack(background_samples[-18:], axis=0)
-                        background = np.median(stack, axis=0).astype(np.uint8)
-                    else:
-                        background = camera_frame.copy()
-                    background_samples.clear()
-                    state.phase = "ready"
-                    print("[Webcam] Background ready. You can step back into the frame.")
+                if elapsed >= CALIBRATION_SECONDS and not background_pending:
+                    samples = background_samples[-18:] or [camera_frame.copy()]
+                    # The median of 18 frames takes ~120 ms: compute it off
+                    # the video thread so the preview does not freeze.
+                    if background_worker.submit(calibration_id, median_background, samples):
+                        background_pending = True
+                        background_samples.clear()
+                if background_pending:
+                    computed = background_worker.take()
+                    if computed is not None and computed[0] == calibration_id:
+                        background = computed[1]
+                        background_pending = False
+                        state.phase = "ready"
+                        print("[Webcam] Background ready. You can step back into the frame.")
                 display = camera_frame
 
             elif background is None:
@@ -1256,6 +1273,8 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     goku_gate.reset()
                     goku_countdown_remaining = None
                 background_samples.clear()
+                background_pending = False
+                calibration_id += 1
                 calibration_remaining = None
                 print("[Webcam] Step out of the frame for 4 seconds: capturing the new background.")
             elif key == ord("r"):

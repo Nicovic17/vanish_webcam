@@ -8,6 +8,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+try:
+    from .blending import blend
+except ImportError:
+    from blending import blend
+
 
 EFFECT_SECONDS = 1.45
 LOG_PATH = Path(__file__).resolve().parent / "assets" / "substitution_log.png"
@@ -80,13 +85,9 @@ def overlay_log(frame: np.ndarray, sprite: np.ndarray, anchor: tuple[int, int, i
     if left >= right or top >= bottom:
         return
     part = sized[top - y1:bottom - y1, left - x1:right - x1]
-    alpha = (part[:, :, 3:4].astype(np.float32) / 255.0) * opacity
+    alpha = part[:, :, 3].astype(np.float32) * (opacity / 255.0)
     destination = frame[top:bottom, left:right]
-    destination[:] = np.clip(
-        part[:, :, :3].astype(np.float32) * alpha
-        + destination.astype(np.float32) * (1.0 - alpha),
-        0, 255,
-    ).astype(np.uint8)
+    destination[:] = blend(part[:, :, :3], destination, alpha)
 
 
 def landed_log_anchor(anchor: tuple[int, int, int], frame_height: int) -> tuple[int, int, int]:
@@ -156,12 +157,8 @@ def _smoke_layer(frame: np.ndarray, anchor: tuple[int, int, int],
     x, y, width, height = cv2.boundingRect(occupied)
     destination = frame[top + y:top + y + height, left + x:left + x + width]
     layer = layer[y:y + height, x:x + width]
-    alpha = (layer[:, :, 3:4].astype(np.float32) / 255.0) * reveal * fade
-    destination[:] = np.clip(
-        layer[:, :, :3].astype(np.float32) * alpha
-        + destination.astype(np.float32) * (1.0 - alpha),
-        0, 255,
-    ).astype(np.uint8)
+    alpha = layer[:, :, 3].astype(np.float32) * (reveal * fade / 255.0)
+    destination[:] = blend(layer[:, :, :3], destination, alpha)
 
 
 def render_substitution(frame: np.ndarray, background: np.ndarray, mask: np.ndarray,
@@ -175,11 +172,7 @@ def render_substitution(frame: np.ndarray, background: np.ndarray, mask: np.ndar
     if age >= 0.13:
         output = background.copy()
     else:
-        person_alpha = mask * max(0.0, 1.0 - age / 0.13)
-        output = (
-            frame.astype(np.float32) * person_alpha[:, :, None]
-            + background.astype(np.float32) * (1.0 - person_alpha[:, :, None])
-        ).astype(np.uint8)
+        output = blend(frame, background, mask * max(0.0, 1.0 - age / 0.13))
     _smoke_layer(output, anchor, age, foreground=False)
     log_opacity = min(1.0, max(0.0, (age - 0.05) / 0.15))
     moving_anchor = falling_log_anchor(anchor, output.shape[0], age)

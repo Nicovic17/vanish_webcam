@@ -10,6 +10,11 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+try:
+    from .blending import blend
+except ImportError:
+    from blending import blend
+
 
 HOLD_SECONDS = 0.5
 TELEPORT_SECONDS = 0.25
@@ -261,22 +266,25 @@ class GokuTeleport:
             self.streaks.append((line_x, start_y, length, 2 if index % 6 == 0 else 1,
                                  index % 4 == 0))
         area = np.s_[y:y + height, x:x + width]
-        alpha = mask[area][:, :, None]
-        self.visible[area] = (
-            frame[area].astype(np.float32) * alpha
-            + background[area].astype(np.float32) * (1.0 - alpha)
-        ).astype(np.uint8)
+        self.visible[area] = blend(frame[area], background[area], mask[area])
+        # Outline only around the body: the gradient grows 1 px and the ghost
+        # is shifted 5 px right, so an 8 px margin holds every changed pixel.
+        top, left = max(0, y - 8), max(0, x - 8)
+        bottom = min(frame_height, y + height + 8)
+        right = min(frame_width, x + width + 8)
+        near = np.s_[top:bottom, left:right]
         outline = cv2.morphologyEx(
-            (mask > 0.42).astype(np.uint8), cv2.MORPH_GRADIENT,
+            (mask[near] > 0.42).astype(np.uint8), cv2.MORPH_GRADIENT,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
         )
         shifted = np.zeros_like(outline)
         shifted[:, 5:] = outline[:, :-5]
-        self.ghost[shifted > 0] = np.clip(
-            self.ghost[shifted > 0].astype(np.int16) + (78, 67, 42), 0, 255,
+        ghost, visible = self.ghost[near], self.visible[near]
+        ghost[shifted > 0] = np.clip(
+            ghost[shifted > 0].astype(np.int16) + (78, 67, 42), 0, 255,
         ).astype(np.uint8)
-        self.visible[outline > 0] = np.clip(
-            self.visible[outline > 0].astype(np.int16) + (45, 35, 20), 0, 255,
+        visible[outline > 0] = np.clip(
+            visible[outline > 0].astype(np.int16) + (45, 35, 20), 0, 255,
         ).astype(np.uint8)
 
     def render(self, background: np.ndarray, age: float, appearing: bool) -> np.ndarray:
