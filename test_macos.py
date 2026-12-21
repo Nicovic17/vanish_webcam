@@ -44,7 +44,7 @@ class MacCameraTests(unittest.TestCase):
         with patch.object(app.platform, "system", return_value="Darwin"):
             text = app.virtual_camera_help(RuntimeError("x"))
         self.assertIn("OBS Studio 30", text)
-        self.assertIn("AVVIA_LOCALE.command", text)
+        self.assertIn("START_LOCAL.command", text)
         self.assertNotIn("Unity", text)
 
 
@@ -76,13 +76,13 @@ class MacSoundTests(unittest.TestCase):
 
 class MacLauncherTests(unittest.TestCase):
     def test_scripts_are_unix_shell_scripts(self):
-        for name in ("AVVIA_LOCALE.command", "AVVIA_OBS.command", "AVVIA_VIRTUAL.command"):
+        for name in ("START_LOCAL.command", "START_OBS.command", "START_VIRTUAL.command"):
             data = (ROOT / name).read_bytes()
             self.assertTrue(data.startswith(b"#!/bin/bash\n"), name)
             self.assertNotIn(b"\r\n", data, name)
 
     def test_launcher_checks_apple_silicon_and_installs_requirements(self):
-        text = (ROOT / "AVVIA_LOCALE.command").read_text(encoding="utf-8")
+        text = (ROOT / "START_LOCAL.command").read_text(encoding="utf-8")
         self.assertIn('uname -m)" != "arm64"', text)
         self.assertIn("pip install -r requirements.txt", text)
         self.assertIn('vanish_cam.py "$@"', text)

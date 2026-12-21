@@ -12,11 +12,11 @@ Runs on **Windows** and on **macOS with Apple silicon** (M1 or later). See [macO
 
 ## Getting started
 
-1. Windows: double-click `AVVIA_LOCALE.bat`. macOS: double-click `AVVIA_LOCALE.command` (see [macOS](#macos)).
+1. Windows: double-click `START_LOCAL.bat`. macOS: double-click `START_LOCAL.command` (see [macOS](#macos)).
 2. In the start menu, choose **Normal Vanish**, **Naruto Vanish**, **Particles**, **Goku**, or **Itachi Uchiha Disappear** with the mouse or keys `1` to `5`.
 3. Choose your webcam in the preview, then confirm with the button or `Enter`.
    Goku then asks how long to hold the gesture to disappear or reappear: press
-   `Enter` for the default 1 second, or type a positive decimal such as `0.5`
+   `Enter` for the default 0.5 seconds, or type a positive decimal such as `1`
    or `0.1`. A decimal comma (`0,5`) also works. Cancel stops the launch.
 4. Step out of the camera frame for 4 seconds while the empty background is captured.
 
@@ -24,11 +24,11 @@ Runs on **Windows** and on **macOS with Apple silicon** (M1 or later). See [macO
 
 **Particles:** Make the same V sign as in Normal Vanish. Your silhouette breaks into small colored fragments that drift sideways as if carried by the wind. The effect lasts about 2.1 seconds. It captures your silhouette once when the effect starts to keep the video smooth.
 
-**Goku:** After choosing the webcam, set the gesture hold time (default 1 second; decimals such as `0.5` and `0.1` are accepted). Hold your index and middle fingers straight and together against your forehead for the selected duration. Animated vertical comic-style lines run across your silhouette just before you teleport away and linger briefly afterward. To reappear, lower your hand, then repeat the gesture for the same selected duration. The return uses the reverse effect. If you break the pose, the countdown starts over. `assets/teleport.MP3` plays on both disappearance and reappearance. The terminal shows the countdown for each gesture. The `V` and `R` keys are disabled in this mode: the gesture is the only way to disappear and reappear. No text is overlaid on the video.
+**Goku:** After choosing the webcam, set the gesture hold time (default 0.5 seconds; values such as `1` and `0.1` are accepted). Hold your index and middle fingers straight and together against your forehead for the selected duration. Animated vertical comic-style lines run across your silhouette just before you teleport away and linger briefly afterward. To reappear, lower your hand, then repeat the gesture for the same selected duration. The return uses the reverse effect. If you break the pose, the countdown starts over. `assets/teleport.MP3` plays on both disappearance and reappearance. The terminal shows the countdown for each gesture. The `V` and `R` keys are disabled in this mode: the gesture is the only way to disappear and reappear. No text is overlaid on the video.
 
 Italiano: in modalita Goku, dopo la scelta della webcam compare una finestra
 per impostare il tempo di mantenimento del gesto per sparire o riapparire.
-Premi `Invio` per 1 secondo, oppure inserisci per esempio `0.5`, `0.1` o `0,5`.
+Premi `Invio` per 0,5 secondi, oppure inserisci per esempio `1`, `0.1` o `0,5`.
 Il valore deve essere maggiore di zero. `Continua` conferma; `Annulla` o `ESC`
 chiudono l'avvio. Sparizione e riapparizione usano entrambe il tempo scelto.
 
@@ -39,21 +39,21 @@ chiudono l'avvio. Sparizione e riapparizione usano entrambe il tempo scelto.
 To start a mode without the menu:
 
 ```powershell
-local_app\AVVIA_LOCALE.bat --mode naruto
-local_app\AVVIA_LOCALE.bat --mode normal
-local_app\AVVIA_LOCALE.bat --mode particles
-local_app\AVVIA_LOCALE.bat --mode goku
-local_app\AVVIA_LOCALE.bat --mode itachi
+local_app\START_LOCAL.bat --mode naruto
+local_app\START_LOCAL.bat --mode normal
+local_app\START_LOCAL.bat --mode particles
+local_app\START_LOCAL.bat --mode goku
+local_app\START_LOCAL.bat --mode itachi
 ```
 
 ## Virtual camera and OBS
 
-If [OBS Studio](https://obsproject.com/) is installed, the app automatically tries to open **OBS Virtual Camera**. The terminal shows the device name. Use `AVVIA_VIRTUAL.bat` to require a virtual camera. Select **OBS Virtual Camera** in the app that will receive the video. OBS's virtual camera must be stopped while this app is producing its output.
+If [OBS Studio](https://obsproject.com/) is installed, the app automatically tries to open **OBS Virtual Camera**. The terminal shows the device name. Use `START_VIRTUAL.bat` to require a virtual camera. Select **OBS Virtual Camera** in the app that will receive the video. OBS's virtual camera must be stopped while this app is producing its output.
 
-To use the effect in an OBS scene, run `AVVIA_OBS.bat`, add a **Window Capture** source, select **Webcam - Anteprima**, and then start the virtual camera from OBS. Alternatively, use [Unity Capture](https://github.com/schellingb/UnityCapture) as a separate virtual video source:
+To use the effect in an OBS scene, run `START_OBS.bat`, add a **Window Capture** source, select **Webcam - Preview**, and then start the virtual camera from OBS. Alternatively, use [Unity Capture](https://github.com/schellingb/UnityCapture) as a separate virtual video source:
 
 ```powershell
-local_app\AVVIA_VIRTUAL.bat --virtual-backend unitycapture
+local_app\START_VIRTUAL.bat --virtual-backend unitycapture
 ```
 
 OBS has only one virtual camera. Do not use it as both an OBS input and output at the same time. See the [pyvirtualcam documentation](https://github.com/letmaik/pyvirtualcam#supported-virtual-cameras).
@@ -63,7 +63,7 @@ OBS has only one virtual camera. Do not use it as both an OBS input and output a
 Requirements: a Mac with Apple silicon (M1 or later; MediaPipe is not available for Intel Macs) and
 [Python 3.10–3.13 for macOS](https://www.python.org/downloads/macos/). Python 3.14 is not supported yet.
 
-1. Double-click `AVVIA_LOCALE.command` in Finder. The first launch creates `.venv-local/` next to the
+1. Double-click `START_LOCAL.command` in Finder. The first launch creates `.venv-local/` next to the
    script and installs the components, so it needs Internet once.
    - If macOS says the file cannot be opened, Control-click it, choose **Open**, then **Open** again.
    - If it is not executable (for example after downloading a ZIP), run `chmod +x *.command` in this folder.
@@ -74,14 +74,14 @@ Requirements: a Mac with Apple silicon (M1 or later; MediaPipe is not available 
 From the Terminal you can pass the same options:
 
 ```bash
-./AVVIA_LOCALE.command --mode naruto
-./AVVIA_LOCALE.command --camera 1 --width 1280 --height 720
+./START_LOCAL.command --mode naruto
+./START_LOCAL.command --camera 1 --width 1280 --height 720
 ```
 
 Virtual camera on Mac: install [OBS Studio](https://obsproject.com/) 30 or later, click **Start Virtual
 Camera** once so macOS installs it, then stop it in OBS. The app then sends its video to **OBS Virtual
-Camera**. `AVVIA_VIRTUAL.command` requires it and `AVVIA_OBS.command` starts without it (for an OBS
-**Window Capture** of **Webcam - Anteprima**). Unity Capture exists only on Windows.
+Camera**. `START_VIRTUAL.command` requires it and `START_OBS.command` starts without it (for an OBS
+**Window Capture** of **Webcam - Preview**). Unity Capture exists only on Windows.
 
 ## Controls
 
@@ -96,7 +96,7 @@ The `V` and `R` keys are disabled in Goku mode.
 You can change the camera, resolution, and maximum virtual-output FPS:
 
 ```powershell
-local_app\AVVIA_LOCALE.bat --camera 1 --width 1280 --height 720 --fps 30
+local_app\START_LOCAL.bat --camera 1 --width 1280 --height 720 --fps 30
 ```
 
 To troubleshoot gesture recognition without adding text to the video, pass `--gesture-debug`. Diagnostic information appears only in the terminal.

@@ -40,6 +40,10 @@ try:
     from . import camera as webcam
 except ImportError:
     import camera as webcam
+try:
+    from ..gesture_worker import GestureWorker
+except ImportError:
+    from gesture_worker import GestureWorker
 
 WINDOW = "Itachi Cam"
 CALIBRATION_SECONDS = 4.0
@@ -281,6 +285,10 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     renderer = Renderer(width, height, quality.supersample, quality.msaa, quality.motion_samples)
     print(f"[Itachi] GPU: {renderer.ctx.info['GL_RENDERER']}  quality {args.quality}")
     segmenter, hands, eyes_tracker = Segmenter(), HandSeal(), EyeTracker()
+    # The hand check (15-30 ms) runs in the background so the video never waits;
+    # checks started before a phase change are ignored via hand_epoch.
+    hand_worker = GestureWorker()
+    hand_epoch = 0
     vcam = open_virtual_camera(args, width, height)
     gate = GestureGate()
 
@@ -386,17 +394,21 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
                     status = "BLACK IMAGE: close Zoom/Teams/OBS, check camera privacy (console)"
 
             elif phase in ("ready", "vanished"):
-                need_check = now - last_check >= 0.085
+                need_check = now - last_check >= 0.085 and not hand_worker.busy
                 if phase == "vanished" or need_check:
                     mask, dilated = segmenter(frame, ms, width, height)
                     if need_check:
                         last_check = now
-                        pose = hands(to_mp(frame), ms, mask)
-                        if args.gesture_debug and now - last_debug > 1.0:
-                            last_debug = now
-                            print(f"[Debug] hands={hands.last_hand_count} seal={pose}")
-                        if gate.update(pose, now):
-                            start_effect(phase == "vanished", frame, ms + 1)
+                        hand_worker.submit((now, hand_epoch), hands, to_mp(frame), ms, mask.copy())
+                finished = hand_worker.take()
+                if finished is not None and finished[0][1] == hand_epoch:
+                    (checked_at, _), pose = finished
+                    if args.gesture_debug and checked_at - last_debug > 1.0:
+                        last_debug = checked_at
+                        print(f"[Debug] hands={hands.last_hand_count} seal={pose}")
+                    if gate.update(pose, checked_at):
+                        hand_epoch += 1
+                        start_effect(phase == "vanished", frame, ms + 1)
                 if phase == "ready":
                     output = frame
                     status = "READY: hands together at chest (or V) to vanish"
@@ -434,13 +446,16 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
             if key in (27, ord("q")):
                 break
             if key == ord(" "):
+                hand_epoch += 1
                 phase, phase_started, effect = "calibrating", now, None
                 samples.clear()
                 sound.stop()
                 print("[Itachi] New background: step out of the frame.")
             elif key == ord("v") and phase == "ready":
+                hand_epoch += 1
                 start_effect(False, frame, ms + 1)
             elif key == ord("r") and phase == "vanished":
+                hand_epoch += 1
                 start_effect(True, frame, ms + 1)
             elif key == ord("f"):
                 fullscreen = not fullscreen
@@ -461,6 +476,7 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
         grabber.close()
         if vcam is not None:
             vcam.close()
+        hand_worker.close()  # finish any running check before closing the hand models
         segmenter.close()
         hands.close()
         eyes_tracker.close()
