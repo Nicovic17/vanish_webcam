@@ -49,7 +49,7 @@ class VirtualCameraTests(unittest.TestCase):
     def test_send_preserves_colors_and_handles_noncontiguous_frames(self):
         camera = Mock(width=40, height=24)
         frame = np.zeros((24, 40, 3), np.uint8)
-        frame[:] = (10, 70, 200)  # BGR: non scambiare rosso e blu.
+        frame[:] = (10, 70, 200)  # BGR: do not swap red and blue.
         app.send_virtual_frame(camera, frame[:, ::-1])
         sent = camera.send.call_args.args[0]
         self.assertTrue(sent.flags.c_contiguous)
@@ -117,7 +117,7 @@ class MenuTests(unittest.TestCase):
                 edition_file.write_text(edition, encoding="utf-8")
                 self.assertEqual(app.edition_modes(edition_file), expected)
             edition_file.write_text("unknown", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "Edizione non riconosciuta"):
+            with self.assertRaisesRegex(RuntimeError, "Unknown edition"):
                 app.edition_modes(edition_file)
 
     def test_single_mode_edition_starts_without_a_menu(self):
@@ -177,6 +177,7 @@ class VideoLoopTests(unittest.TestCase):
         with ExitStack() as mocks:
             mocks.enter_context(patch.object(app, "parse_args", return_value=arguments(mode=mode)))
             mocks.enter_context(patch.object(app, "download_models"))
+            mocks.enter_context(patch.object(app, "GESTURE_THREAD", False))
             mocks.enter_context(patch.object(app, "open_camera", return_value=capture))
             mocks.enter_context(patch.object(app, "create_tasks", return_value=(segmenter, recognizer)))
             opening = mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=camera))
@@ -207,7 +208,7 @@ class VideoLoopTests(unittest.TestCase):
             camera.close.assert_called_once()
             destroy.assert_called_once()
             if mode == "particles":
-                segment.assert_called_once()  # Una sola acquisizione della sagoma.
+                segment.assert_called_once()  # Only one silhouette capture.
         return frames, camera, displayed
 
     def test_preview_and_virtual_output_are_clean_in_all_phases(self):
@@ -217,7 +218,7 @@ class VideoLoopTests(unittest.TestCase):
             np.testing.assert_array_equal(sent.args[0], preview)
         np.testing.assert_array_equal(displayed[0], frames[0])  # Calibrazione.
         np.testing.assert_array_equal(displayed[2], frames[2])  # Pronto.
-        np.testing.assert_array_equal(displayed[4], frames[1])  # Sparito: solo sfondo.
+        np.testing.assert_array_equal(displayed[4], frames[1])  # Vanished: background only.
 
     def test_first_gesture_starts_dissolve_in_preview_and_virtual_output(self):
         frames, camera, displayed = self.run_mock_video(gesture=("Victory", 0.9))
@@ -273,6 +274,7 @@ class VideoLoopTests(unittest.TestCase):
         keys[-1] = ord("q")
         with ExitStack() as mocks:
             mocks.enter_context(patch.object(app, "download_models"))
+            mocks.enter_context(patch.object(app, "GESTURE_THREAD", False))
             mocks.enter_context(patch.object(app, "open_camera", return_value=capture))
             mocks.enter_context(patch.object(app, "create_tasks", return_value=(segmenter, recognizer)))
             mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=camera))
@@ -286,7 +288,7 @@ class VideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch.object(app.cv2, "waitKey", side_effect=keys))
             printed = mocks.enter_context(patch("builtins.print"))
             with ExitStack() as resources:
-                self.assertEqual(app.run_camera(arguments(mode="goku"), resources, "goku"), 0)
+                self.assertEqual(app.run_camera(arguments(mode="goku", goku_delay=1.0), resources, "goku"), 0)
 
         self.assertEqual(masks.call_count, 2)
         sound_factory.assert_called_once_with(app.TELEPORT_SOUND_PATH)
@@ -294,10 +296,10 @@ class VideoLoopTests(unittest.TestCase):
         countdown = [call.args[0] for call in printed.call_args_list
                      if call.args and call.args[0].startswith("[Goku] ")]
         self.assertEqual(countdown, [
-            "[Goku] Sparizione tra 1...",
-            "[Goku] Sparizione!",
-            "[Goku] Riapparizione tra 1...",
-            "[Goku] Riapparizione!",
+            "[Goku] Vanishing in 1...",
+            "[Goku] Vanishing!",
+            "[Goku] Reappearing in 1...",
+            "[Goku] Reappearing!",
         ])
         np.testing.assert_array_equal(displayed[2], frames[2])
         np.testing.assert_array_equal(displayed[14], frames[1])

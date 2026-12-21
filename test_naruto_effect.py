@@ -145,6 +145,7 @@ class NarutoVideoLoopTests(unittest.TestCase):
         with ExitStack() as mocks:
             mocks.enter_context(patch.object(app, "parse_args", return_value=arguments(mode="naruto")))
             mocks.enter_context(patch.object(app, "download_models"))
+            mocks.enter_context(patch.object(app, "GESTURE_THREAD", False))
             mocks.enter_context(patch.object(app, "open_camera", return_value=capture))
             mocks.enter_context(patch.object(app, "create_tasks", return_value=(segmenter, recognizer)))
             mocks.enter_context(patch.object(app, "VanishSound", return_value=sound))

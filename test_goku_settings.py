@@ -11,7 +11,7 @@ from local_app import vanish_cam as app
 
 class SettingsTests(unittest.TestCase):
     def test_parse_default_positive_decimals_and_decimal_comma(self):
-        for text,expected in (('',1),('1',1),('0.5',.5),('0.1',.1),(' 0,5 ',.5),('.1',.1),('2.5',2.5)):
+        for text,expected in (('',settings.HOLD_SECONDS),('1',1),('0.5',.5),('0.1',.1),(' 0,5 ',.5),('.1',.1),('2.5',2.5)):
             self.assertEqual(settings.parse_goku_delay(text),expected)
         for text in ('0','-1','nan','inf','1.2.3','abc'):
             with self.assertRaises(ValueError):
@@ -26,7 +26,7 @@ class SettingsTests(unittest.TestCase):
             return settings.choose_goku_delay(guard=check)
 
     def test_keyboard_default_and_fractional_entry_replace_default(self):
-        self.assertEqual(self.dialog([13]),1)
+        self.assertEqual(self.dialog([13]),settings.HOLD_SECONDS)
         for text in ('0.5','0.1','0,5','.5'):
             self.assertEqual(self.dialog([*map(ord,text),13]),float(text.replace(',','.')))
 
@@ -86,6 +86,7 @@ class SettingsTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch('builtins.print'))
             stack.enter_context(patch.object(app,'download_models'))
+            stack.enter_context(patch.object(app,'GESTURE_THREAD',False))
             stack.enter_context(patch.object(app,'open_camera',return_value=capture))
             stack.enter_context(patch.object(app,'create_tasks',return_value=(Mock(),recognizer)))
             stack.enter_context(patch.object(app,'open_virtual_camera',return_value=None))

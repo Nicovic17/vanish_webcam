@@ -66,6 +66,26 @@ class GokuPoseTests(unittest.TestCase):
         detector.close()
         self.assertTrue(hands.closed and faces.closed)
 
+    def test_face_hidden_by_the_hand_is_remembered(self):
+        face = SimpleNamespace(bounding_box=SimpleNamespace(
+            origin_x=100, origin_y=40, width=100, height=120,
+        ))
+        faces = iter([[face], [], [], []])
+        face_detector = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(detections=next(faces)),
+            close=lambda: None,
+        )
+        hand_detector = SimpleNamespace(
+            detect_for_video=lambda image, timestamp: SimpleNamespace(hand_landmarks=[gesture_hand()]),
+            close=lambda: None,
+        )
+        detector = GokuPoseRecognizer(hand_detector, face_detector)
+        image = SimpleNamespace(width=320, height=240)
+        self.assertTrue(detector.recognize_pose(image, 1000))
+        self.assertTrue(detector.recognize_pose(image, 1500))  # Face covered by the hand.
+        self.assertTrue(detector.recognize_pose(image, 1950))
+        self.assertFalse(detector.recognize_pose(image, 2100))  # Gone too long.
+
     def test_cropped_hand_retry_recovers_small_fingers(self):
         face = SimpleNamespace(bounding_box=SimpleNamespace(
             origin_x=100, origin_y=40, width=100, height=120,
@@ -108,25 +128,39 @@ class GokuTimingTests(unittest.TestCase):
             self.assertEqual(gate.hold_seconds,duration)
             self.assertFalse(gate.update(True,10))
 
+    def test_default_hold_is_half_a_second(self):
+        gate = GokuGestureGate()
+        self.assertEqual(HOLD_SECONDS, 0.5)
+        for now in (1.0, 1.1, 1.2, 1.3, 1.4):
+            self.assertFalse(gate.update(True, now))
+        self.assertTrue(gate.update(True, 1.5))
+
+    def test_slow_or_missed_check_keeps_the_hold(self):
+        gate = GokuGestureGate(hold_seconds=0.5)
+        self.assertFalse(gate.update(True, 1.0))
+        self.assertFalse(gate.update(False, 1.1))   # Hand lost for one check.
+        self.assertFalse(gate.update(True, 1.4))    # Next check 0.4 s later.
+        self.assertTrue(gate.update(True, 1.5))
+
     def test_invalid_hold_times_rejected(self):
         for duration in (0,-1,float('nan'),float('inf')):
             with self.assertRaises(ValueError):
                 GokuGestureGate(hold_seconds=duration)
 
     def test_one_second_and_release_required_for_reappearance(self):
-        gate = GokuGestureGate()
+        gate = GokuGestureGate(hold_seconds=1.0)
         for index in range(10):
             self.assertFalse(gate.update(True, 10.0 + index * 0.1))
-        self.assertTrue(gate.update(True, 10.0 + HOLD_SECONDS))
+        self.assertTrue(gate.update(True, 11.0))
         self.assertFalse(gate.update(True, 20.0))  # Holding cannot retrigger.
         self.assertFalse(gate.update(False, 20.1))
         self.assertFalse(gate.update(False, 20.5))
         for index in range(10):
             self.assertFalse(gate.update(True, 21.0 + index * 0.1))
-        self.assertTrue(gate.update(True, 21.0 + HOLD_SECONDS))
+        self.assertTrue(gate.update(True, 22.0))
 
     def test_breaking_pose_resets_countdown(self):
-        gate = GokuGestureGate()
+        gate = GokuGestureGate(hold_seconds=1.0)
         gate.update(True, 1.0)
         gate.update(False, 2.0)
         gate.update(False, 2.3)
@@ -135,7 +169,7 @@ class GokuTimingTests(unittest.TestCase):
         self.assertTrue(gate.update(True, 4.0))
 
     def test_single_tracking_miss_does_not_erase_a_real_hold(self):
-        gate = GokuGestureGate()
+        gate = GokuGestureGate(hold_seconds=1.0)
         gate.update(True, 1.0)
         gate.update(True, 1.1)
         gate.update(False, 1.2)
