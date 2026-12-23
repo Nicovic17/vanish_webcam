@@ -39,4 +39,10 @@ if ! "$PY" -c "import cv2, mediapipe, numpy, pyvirtualcam, moderngl, pygame" >/d
 fi
 
 echo "[Vanish Lab] Avvio la webcam..."
-"$PY" vanish_cam.py "$@" || fail "Impossibile avviare Vanish Lab."
+"$PY" vanish_cam.py "$@"
+status=$?
+# 130, 137 e 143: chiusa con Ctrl-C o da un altro programma, non e' un errore.
+case "$status" in
+  0|130|137|143) exit 0 ;;
+  *) fail "Vanish Lab si e' chiuso con un errore (codice $status)." ;;
+esac

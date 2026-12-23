@@ -7,6 +7,7 @@ import numpy as np
 
 from local_app import goku_settings as settings
 from local_app import vanish_cam as app
+from local_app.test_video_output import predictable_loop
 
 
 class SettingsTests(unittest.TestCase):
@@ -91,6 +92,7 @@ class SettingsTests(unittest.TestCase):
             stack.enter_context(patch.object(app,'open_virtual_camera',return_value=None))
             stack.enter_context(patch.object(app,'VanishSound',return_value=sound))
             stack.enter_context(patch.object(app,'person_mask',return_value=np.ones((80,120),np.float32)))
+            predictable_loop(stack)
             stack.enter_context(patch.object(app.time,'perf_counter',side_effect=lambda:clock[0]))
             for name in ('namedWindow','resizeWindow','destroyAllWindows','imshow'):
                 stack.enter_context(patch.object(app.cv2,name))

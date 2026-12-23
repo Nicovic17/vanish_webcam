@@ -6,7 +6,7 @@ import mediapipe as mp
 
 from local_app.goku_effect import (
     GokuGestureGate, GokuPoseRecognizer, GokuTeleport, HOLD_SECONDS, TELEPORT_SECONDS,
-    fingers_on_forehead,
+    FACE_MEMORY_MS, KEEP_LIMITS, KEEP_MS, TRACKING_GRACE_SECONDS, fingers_on_forehead,
 )
 
 
@@ -25,6 +25,17 @@ def gesture_hand(index_tip=(130, 55), middle_tip=(139, 55), open_ring=False):
 class GokuPoseTests(unittest.TestCase):
     def test_joined_extended_fingers_on_forehead(self):
         self.assertTrue(fingers_on_forehead([gesture_hand()], [(100, 40, 100, 120)], 320, 240))
+
+    def test_slightly_bent_fingertips_still_match(self):
+        hand = gesture_hand()
+        for joint, (x, y) in {7: (108, 84), 8: (134, 78), 11: (118, 84), 12: (144, 78)}.items():
+            hand[joint] = SimpleNamespace(x=x / 320, y=y / 240)
+        self.assertTrue(fingers_on_forehead([hand], [(100, 40, 100, 120)], 320, 240))
+
+    def test_fingertips_on_the_fringe_match_but_above_the_head_do_not(self):
+        hand = gesture_hand()
+        self.assertTrue(fingers_on_forehead([hand], [(100, 90, 100, 100)], 320, 240))
+        self.assertFalse(fingers_on_forehead([hand], [(100, 110, 100, 100)], 320, 240))
 
     def test_requires_face_contact_and_two_joined_fingers(self):
         for hands, faces in (
@@ -54,6 +65,7 @@ class GokuPoseTests(unittest.TestCase):
         faces = FakeDetector([
             SimpleNamespace(detections=[face]),
             SimpleNamespace(detections=[]),
+            SimpleNamespace(detections=[]),
         ])
         hands = FakeDetector([
             SimpleNamespace(hand_landmarks=[gesture_hand()]),
@@ -62,9 +74,40 @@ class GokuPoseTests(unittest.TestCase):
         detector = GokuPoseRecognizer(hands, faces)
         image = SimpleNamespace(width=320, height=240)
         self.assertTrue(detector.recognize_pose(image, 1000))
-        self.assertTrue(detector.recognize_pose(image, 1150))  # Brief face occlusion.
+        self.assertTrue(detector.recognize_pose(image, 1000 + FACE_MEMORY_MS))  # Hand hides the face.
+        self.assertFalse(detector.recognize_pose(image, 1001 + FACE_MEMORY_MS))  # Face really gone.
         detector.close()
         self.assertTrue(hands.closed and faces.closed)
+
+    def test_inexact_pose_continues_a_hold_but_never_starts_it(self):
+        exact = gesture_hand()
+        loose = gesture_hand()
+        for joint, (x, y) in {13: (160, 145), 14: (160, 115), 15: (164, 92), 16: (182, 84)}.items():
+            loose[joint] = SimpleNamespace(x=x / 320, y=y / 240)  # Ring finger half open.
+        faces = [(100, 40, 100, 120)]
+        self.assertFalse(fingers_on_forehead([loose], faces, 320, 240))
+        self.assertTrue(fingers_on_forehead([loose], faces, 320, 240, KEEP_LIMITS))
+        for hand in (gesture_hand(open_ring=True), gesture_hand(middle_tip=(205, 55)),
+                     gesture_hand(index_tip=(130, 120), middle_tip=(139, 120))):
+            self.assertFalse(fingers_on_forehead([hand], faces, 320, 240, KEEP_LIMITS))
+
+        shown = [loose]
+        face = SimpleNamespace(bounding_box=SimpleNamespace(origin_x=100, origin_y=40, width=100, height=120))
+        recognizer = GokuPoseRecognizer(
+            SimpleNamespace(detect_for_video=lambda image, ms: SimpleNamespace(hand_landmarks=list(shown))),
+            SimpleNamespace(detect_for_video=lambda image, ms: SimpleNamespace(detections=[face])),
+        )
+        image = SimpleNamespace(width=320, height=240)
+        self.assertFalse(recognizer.recognize_pose(image, 0))
+        shown[:] = [exact]
+        self.assertTrue(recognizer.recognize_pose(image, 100))
+        shown[:] = [loose]
+        self.assertTrue(recognizer.recognize_pose(image, 200))
+        self.assertTrue(recognizer.recognize_pose(image, 200 + KEEP_MS))
+        shown[:] = []
+        self.assertFalse(recognizer.recognize_pose(image, 300 + KEEP_MS))
+        shown[:] = [loose]  # Too long since the last pose.
+        self.assertFalse(recognizer.recognize_pose(image, 201 + 2 * KEEP_MS))
 
     def test_cropped_hand_retry_recovers_small_fingers(self):
         face = SimpleNamespace(bounding_box=SimpleNamespace(
@@ -143,6 +186,17 @@ class GokuTimingTests(unittest.TestCase):
         for index in range(14, 20):
             gate.update(True, index * 0.1)
         self.assertTrue(gate.update(True, 2.0))
+
+    def test_hold_survives_misses_within_grace_but_not_beyond(self):
+        gate = GokuGestureGate()
+        gate.update(True, 1.0)
+        gate.update(False, 1.2)
+        self.assertFalse(gate.update(True, 1.0 + TRACKING_GRACE_SECONDS))
+        self.assertTrue(gate.update(True, 2.0))
+        gate.reset()
+        gate.update(True, 5.0)
+        gate.update(False, 5.1 + TRACKING_GRACE_SECONDS)
+        self.assertFalse(gate.update(True, 6.0))
 
 
 class TeleportTests(unittest.TestCase):

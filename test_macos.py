@@ -2,6 +2,7 @@
 
 import argparse
 import importlib
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -33,12 +34,47 @@ class MacCameraTests(unittest.TestCase):
         self.assertEqual(video.call_args_list[1].args, (0,))
         closed.release.assert_called_once()
 
-    def test_itachi_engine_tries_avfoundation_first_and_needs_no_pygrabber(self):
+    def test_itachi_engine_tries_avfoundation_first(self):
         webcam = itachi_module("camera")
         with patch.object(webcam, "WINDOWS", False), patch.object(webcam, "MACOS", True):
-            strategies = webcam._strategies()
-            self.assertEqual(webcam.list_cameras(), [])
-        self.assertEqual(strategies[0][1], webcam.cv2.CAP_AVFOUNDATION)
+            self.assertEqual(webcam._strategies()[0][1], webcam.cv2.CAP_AVFOUNDATION)
+
+    def list_on_mac(self, output=None, error=None):
+        webcam = itachi_module("camera")
+        found = MagicMock(stdout=output)
+        with patch.object(webcam, "WINDOWS", False), patch.object(webcam, "MACOS", True), \
+             patch.object(webcam.subprocess, "run", return_value=found, side_effect=error), \
+             patch("builtins.print"):
+            return webcam, webcam.list_cameras()
+
+    def test_cameras_follow_opencv_order_and_the_app_output_is_never_the_input(self):
+        # OpenCV sorts by unique ID, system_profiler does not.
+        webcam, cameras = self.list_on_mac(json.dumps({"SPCameraDataType": [
+            {"_name": "FaceTime HD Camera", "spcamera_unique-id": "F0000000"},
+            {"_name": "OBS Virtual Camera", "spcamera_unique-id": "7626645E"},
+        ]}))
+        self.assertEqual([camera.name for camera in cameras], ["OBS Virtual Camera", "FaceTime HD Camera"])
+        self.assertEqual(webcam.default_camera(cameras), 1)
+        self.assertEqual(webcam.real_camera(cameras, 0), 1)
+        self.assertEqual(webcam.real_camera(cameras, 1), 1)
+        self.assertEqual(webcam.real_camera(cameras, 5), 5)
+
+    def test_unknown_camera_names_do_not_stop_the_app(self):
+        for output, error in (("not json", None), ("{}", None), (None, OSError("missing"))):
+            webcam, cameras = self.list_on_mac(output, error)
+            self.assertEqual(cameras, [])
+            self.assertEqual(webcam.real_camera(cameras, 0), 0)
+
+    def test_run_moves_from_the_virtual_output_to_the_real_webcam(self):
+        webcam = itachi_module("camera")
+        cameras = [webcam.CameraInfo(0, "OBS Virtual Camera"), webcam.CameraInfo(1, "FaceTime HD Camera")]
+        for virtual, expected in ((None, 1), (False, 0)):
+            args = argparse.Namespace(mode="normal", camera=0, no_mirror=False, virtual_camera=virtual)
+            with patch.object(app, "parse_args", return_value=args), patch.object(app, "macos"), \
+                 patch.object(app.webcam, "list_cameras", return_value=cameras), \
+                 patch.object(app, "run_camera", return_value=0) as video, patch("builtins.print"):
+                self.assertEqual(app.run(), 0)
+            self.assertEqual(video.call_args.args[0].camera, expected)
 
     def test_virtual_camera_help_points_to_obs_and_the_mac_launcher(self):
         with patch.object(app.platform, "system", return_value="Darwin"):
@@ -89,6 +125,8 @@ class MacLauncherTests(unittest.TestCase):
 
     def test_windows_only_packages_are_skipped_on_mac(self):
         lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        mediapipe = [line for line in lines if line.startswith("mediapipe")]
+        self.assertTrue(any('==1.2.3; sys_platform == "darwin"' in line for line in mediapipe))
         pygrabber = [line for line in lines if line.startswith("pygrabber")]
         self.assertEqual(len(pygrabber), 1)
         self.assertIn('sys_platform == "win32"', pygrabber[0])

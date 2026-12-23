@@ -17,6 +17,7 @@ MODEL_DIR = Path(__file__).resolve().parent / "models"
 SEGMENTER_MODEL = MODEL_DIR / "selfie_segmenter_landscape.tflite"
 HAND_MODEL = MODEL_DIR / "hand_landmarker.task"
 FACE_MODEL = MODEL_DIR / "face_landmarker.task"
+PERSON_FACE_MODEL = MODEL_DIR / "blaze_face_short_range.tflite"  # Is anybody in the frame?
 
 # FaceMesh indices: eye corners, mid upper/lower lid, iris centre and ring.
 EYES = (

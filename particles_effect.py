@@ -5,6 +5,11 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
+try:
+    from .itachi_cam.blend import blend
+except ImportError:
+    from itachi_cam.blend import blend
+
 
 PARTICLE_SECONDS = 2.1
 BODY_SECONDS = 1.05
@@ -76,17 +81,9 @@ class ParticleEffect:
         front = max(0.0, age / BODY_SECONDS)
         if front < 1.08:
             survival = np.clip((self.field - front) * 13.0 + 0.5, 0.0, 1.0)
-            alpha = (self.mask * survival)[:, :, None]
-            background_area = background[area]
-            body = (
-                self.person.astype(np.float32) * alpha
-                + background_area.astype(np.float32) * (1.0 - alpha)
-            ).astype(np.uint8)
+            body = blend(self.person, background[area], self.mask * survival)
             edge = (np.abs(self.field - front) < 0.025) & (self.mask > 0.45)
-            if np.any(edge):
-                body[edge] = np.clip(
-                    body[edge].astype(np.int16) + (45, 32, 12), 0, 255,
-                ).astype(np.uint8)
+            cv2.add(body, (45, 32, 12, 0), dst=body, mask=edge.astype(np.uint8))
             output[area] = body
 
         active = (self.release_at <= age) & (age - self.release_at < self.life)

@@ -18,7 +18,7 @@ Runs on **Windows** and on **macOS with Apple silicon** (M1 or later). See [macO
    Goku then asks how long to hold the gesture to disappear or reappear: press
    `Enter` for the default 1 second, or type a positive decimal such as `0.5`
    or `0.1`. A decimal comma (`0,5`) also works. Cancel stops the launch.
-4. Step out of the camera frame for 4 seconds while the empty background is captured.
+4. Step completely out of the camera frame. The background is captured as soon as nobody is visible and nothing moves (usually 1–4 seconds); on macOS a sound tells you when you can return. If a poster or a TV is mistaken for a person, press `B` to use the scene as it is.
 
 **Normal Vanish:** Raise your index and middle fingers in a V sign. The dissolve starts as soon as the gesture is recognized and lasts about 3.6 seconds.
 
@@ -83,9 +83,13 @@ Camera** once so macOS installs it, then stop it in OBS. The app then sends its 
 Camera**. `AVVIA_VIRTUAL.command` requires it and `AVVIA_OBS.command` starts without it (for an OBS
 **Window Capture** of **Webcam - Anteprima**). Unity Capture exists only on Windows.
 
+Installing OBS can change the camera numbers on Mac. If `--camera` points to OBS Virtual Camera, the
+app switches to the real webcam. `--goku-delay 0.5` skips the window that asks for Goku's hold time.
+
 ## Controls
 
 - `SPACE`: capture a new background.
+- `B`: while the background is being captured, use the scene as it is.
 - `R`: make the person reappear.
 - `V`: manually start the selected mode's effect.
 - `F`: toggle fullscreen.
