@@ -16,6 +16,7 @@ import argparse
 import sys
 import threading
 import time
+from time import monotonic as _monotonic
 
 import cv2
 import numpy as np
@@ -59,6 +60,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="Require (or with --no-virtual-camera disable) the virtual camera")
     ap.add_argument("--virtual-backend", choices=("obs", "unitycapture"), default=None)
     ap.add_argument("--virtual-device", default=None)
+    ap.add_argument("--virtual-width", type=int, default=None,
+                    help="Virtual camera output width (default: at least 1280x720; 0 = match webcam)")
+    ap.add_argument("--virtual-height", type=int, default=None,
+                    help="Virtual camera output height (default: at least 1280x720; 0 = match webcam)")
     ap.add_argument("--static-plate", action="store_true",
                     help="Show only the captured background (default: live room, person removed)")
     ap.add_argument("--no-sound", action="store_true")
@@ -220,6 +225,84 @@ def choose_camera(mirror: bool, guard=None, output_active: bool = True) -> int |
         cv2.destroyWindow(title)
 
 
+def _even_dim(value: float) -> int:
+    rounded = max(2, int(round(value)))
+    return rounded - (rounded % 2)
+
+
+def resolve_virtual_size(args, width: int, height: int) -> tuple[int, int]:
+    req_w = getattr(args, "virtual_width", None)
+    req_h = getattr(args, "virtual_height", None)
+    if req_w == 0 or req_h == 0:
+        return width, height
+    if req_w is not None and req_h is not None:
+        return _even_dim(req_w), _even_dim(req_h)
+    if req_w is not None:
+        return _even_dim(req_w), _even_dim(req_w * height / max(1, width))
+    if req_h is not None:
+        return _even_dim(req_h * width / max(1, height)), _even_dim(req_h)
+    if width < 1280 or height < 720:
+        return 1280, 720
+    return _even_dim(width), _even_dim(height)
+
+
+def format_virtual_frame(frame: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
+    src_h, src_w = frame.shape[:2]
+    if (src_w, src_h) == (target_width, target_height):
+        return np.ascontiguousarray(frame)
+    if abs((src_w / max(1, src_h)) - (target_width / max(1, target_height))) <= 0.02:
+        return np.ascontiguousarray(cv2.resize(frame, (target_width, target_height), interpolation=cv2.INTER_LINEAR))
+    scale = min(target_width / max(1, src_w), target_height / max(1, src_h))
+    fit_w = max(1, int(round(src_w * scale)))
+    fit_h = max(1, int(round(src_h * scale)))
+    resized = cv2.resize(frame, (fit_w, fit_h), interpolation=cv2.INTER_LINEAR)
+    canvas = np.zeros((target_height, target_width, 3), dtype=frame.dtype)
+    left = (target_width - fit_w) // 2
+    top = (target_height - fit_h) // 2
+    canvas[top : top + fit_h, left : left + fit_w] = resized
+    return canvas
+
+
+class VirtualCameraKeepalive:
+    """Thread-safe wrapper that keeps sending the latest frame if rendering stalls."""
+
+    def __init__(self, camera, fps: float) -> None:
+        self.camera = camera
+        self.fps = max(1.0, float(fps))
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.last_frame: np.ndarray | None = None
+        self.last_sent = 0.0
+        self.stale_after = max(0.08, 2.0 / self.fps)
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def send(self, frame: np.ndarray) -> None:
+        prepared = format_virtual_frame(frame, self.camera.width, self.camera.height)
+        with self.lock:
+            self.last_frame = prepared
+            self.last_sent = _monotonic()
+            self.camera.send(prepared)
+
+    def _loop(self) -> None:
+        interval = 1.0 / self.fps
+        while not self.stop_event.wait(interval):
+            with self.lock:
+                if self.last_frame is None or _monotonic() - self.last_sent < self.stale_after:
+                    continue
+                try:
+                    self.camera.send(self.last_frame)
+                    self.last_sent = _monotonic()
+                except Exception:  # noqa: BLE001
+                    return
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.thread.join(timeout=1.0)
+        with self.lock:
+            self.camera.close()
+
+
 def open_virtual_camera(args, width: int, height: int):
     if args.virtual_camera is False:
         return None
@@ -281,7 +364,9 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     renderer = Renderer(width, height, quality.supersample, quality.msaa, quality.motion_samples)
     print(f"[Itachi] GPU: {renderer.ctx.info['GL_RENDERER']}  quality {args.quality}")
     segmenter, hands, eyes_tracker = Segmenter(), HandSeal(), EyeTracker()
-    vcam = open_virtual_camera(args, width, height)
+    v_width, v_height = resolve_virtual_size(args, width, height)
+    raw_vcam = open_virtual_camera(args, v_width, v_height)
+    vcam = VirtualCameraKeepalive(raw_vcam, args.fps) if raw_vcam is not None else None
     gate = GestureGate()
 
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
@@ -428,7 +513,7 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
             if guard:
                 guard()
             if vcam is not None:
-                vcam.send(np.ascontiguousarray(output))
+                vcam.send(output)
             cv2.imshow(window, hud(output, status) if show_hud and status else output)
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):

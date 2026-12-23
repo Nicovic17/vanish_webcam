@@ -62,13 +62,46 @@ class VirtualCameraTests(unittest.TestCase):
         self.assertEqual(sent.shape, (24, 40, 3))
         self.assertTrue((sent == 42).all())
 
+    def test_send_preserves_aspect_ratio_when_4_3_goes_to_16_9(self):
+        camera = Mock(width=128, height=72)
+        app.send_virtual_frame(camera, np.full((48, 64, 3), 200, np.uint8))
+        sent = camera.send.call_args.args[0]
+        self.assertEqual(sent.shape, (72, 128, 3))
+        self.assertTrue((sent[:, :16] == 0).all())
+        self.assertTrue((sent[:, 16:112] == 200).all())
+        self.assertTrue((sent[:, 112:] == 0).all())
+
+    def test_resolve_virtual_size_defaults_to_720p_for_browser_compatibility(self):
+        cli_args = arguments(virtual_width=None, virtual_height=None)
+        self.assertEqual(app.resolve_virtual_size(cli_args, 960, 540), (1280, 720))
+        self.assertEqual(app.resolve_virtual_size(cli_args, 640, 480), (1280, 720))
+        self.assertEqual(app.resolve_virtual_size(cli_args, 1920, 1080), (1920, 1080))
+        match_cam = arguments(virtual_width=0, virtual_height=None)
+        self.assertEqual(app.resolve_virtual_size(match_cam, 960, 540), (960, 540))
+        custom = arguments(virtual_width=1920, virtual_height=1080)
+        self.assertEqual(app.resolve_virtual_size(custom, 960, 540), (1920, 1080))
+
+    def test_keepalive_repeats_stale_frame_and_closes_cleanly(self):
+        import time as _time
+        camera = Mock(width=40, height=24)
+        pumper = app.VirtualCameraKeepalive(camera, fps=30.0)
+        pumper.stale_after = 0.02
+        try:
+            pumper.send(np.full((24, 40, 3), 99, np.uint8))
+            _time.sleep(0.12)
+            self.assertGreaterEqual(camera.send.call_count, 2)
+        finally:
+            pumper.close()
+        camera.close.assert_called_once()
+
 
 class MenuTests(unittest.TestCase):
     def test_camera_selector_previews_and_switches_devices(self):
         cameras = [Mock(), Mock()]
         for camera in cameras:
             camera.read.return_value = (True, np.zeros((24, 40, 3), np.uint8))
-        with patch.object(app, "open_camera", side_effect=cameras) as opening, \
+        with patch.object(app, "list_cameras", return_value=[]), \
+             patch.object(app, "open_camera", side_effect=cameras) as opening, \
              patch.object(app.cv2, "namedWindow"), \
              patch.object(app.cv2, "setMouseCallback"), \
              patch.object(app.cv2, "imshow"), \
@@ -83,7 +116,8 @@ class MenuTests(unittest.TestCase):
     def test_camera_selector_waits_for_an_available_device(self):
         camera = Mock()
         camera.read.return_value = (True, np.zeros((24, 40, 3), np.uint8))
-        with patch.object(app, "open_camera", side_effect=(RuntimeError("missing"), camera)), \
+        with patch.object(app, "list_cameras", return_value=[]), \
+             patch.object(app, "open_camera", side_effect=(RuntimeError("missing"), camera)), \
              patch.object(app.cv2, "namedWindow"), \
              patch.object(app.cv2, "setMouseCallback"), \
              patch.object(app.cv2, "imshow"), \
@@ -99,7 +133,8 @@ class MenuTests(unittest.TestCase):
             (False, None),
             (True, np.zeros((24, 40, 3), np.uint8)),
         )
-        with patch.object(app, "open_camera", return_value=camera), \
+        with patch.object(app, "list_cameras", return_value=[]), \
+             patch.object(app, "open_camera", return_value=camera), \
              patch.object(app.cv2, "namedWindow"), \
              patch.object(app.cv2, "setMouseCallback"), \
              patch.object(app.cv2, "imshow"), \
@@ -109,6 +144,23 @@ class MenuTests(unittest.TestCase):
             self.assertEqual(app.choose_camera(), 0)
         self.assertEqual(camera.read.call_count, 2)
         camera.release.assert_called_once()
+
+    def test_camera_selector_skips_and_blocks_virtual_output_device(self):
+        from local_app.itachi_cam.camera import CameraInfo
+        devices = [CameraInfo(0, "OBS Virtual Camera"), CameraInfo(1, "Integrated Webcam")]
+        camera = Mock()
+        camera.read.return_value = (True, np.zeros((24, 40, 3), np.uint8))
+        with patch.object(app, "list_cameras", return_value=devices), \
+             patch.object(app, "open_camera", return_value=camera) as opening, \
+             patch.object(app.cv2, "namedWindow"), \
+             patch.object(app.cv2, "setMouseCallback"), \
+             patch.object(app.cv2, "imshow"), \
+             patch.object(app.cv2, "destroyWindow"), \
+             patch.object(app.cv2, "getWindowProperty", return_value=1), \
+             patch.object(app.cv2, "waitKey", side_effect=(ord("0"), 13, ord("1"), 13)):
+            self.assertEqual(app.choose_camera(), 1)
+        self.assertEqual(opening.call_args_list, [call(1, 640, 360), call(1, 640, 360)])
+        self.assertEqual(camera.release.call_count, 2)
 
     def test_packaged_edition_limits_available_modes(self):
         with TemporaryDirectory() as directory:

@@ -8,7 +8,9 @@ import argparse
 import os
 import platform
 import sys
+import threading
 import time
+from time import monotonic as _monotonic
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
@@ -103,6 +105,8 @@ CALIBRATION_SECONDS = 4.0
 BACKGROUND_SAMPLE_SECONDS = 0.55
 VANISH_SECONDS = 3.6
 GESTURE_INTERVAL_SECONDS = 0.14
+DEFAULT_VIRTUAL_WIDTH = 1280
+DEFAULT_VIRTUAL_HEIGHT = 720
 
 
 @dataclass
@@ -121,6 +125,13 @@ def positive_fps(value: str) -> float:
     return fps
 
 
+def non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("Il valore deve essere >= 0.")
+    return number
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Scegli un effetto di sparizione per la webcam."
@@ -131,6 +142,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--width", type=int, default=960, help="Larghezza video")
     parser.add_argument("--height", type=int, default=540, help="Altezza video")
+    parser.add_argument(
+        "--virtual-width", type=non_negative_int, default=None,
+        help="Larghezza uscita virtuale (default: almeno 1280x720 per browser/WhatsApp Web; 0 = uguale alla webcam)",
+    )
+    parser.add_argument(
+        "--virtual-height", type=non_negative_int, default=None,
+        help="Altezza uscita virtuale (default: almeno 1280x720 per browser/WhatsApp Web; 0 = uguale alla webcam)",
+    )
     parser.add_argument(
         "--fullscreen", action="store_true", help="Avvia a schermo intero"
     )
@@ -231,15 +250,45 @@ def choose_mode(available: tuple[str, ...] | None = None, guard=None) -> str | N
         cv2.destroyWindow(title)
 
 
-def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> int | None:
+def _webcam_module():
+    try:
+        from .itachi_cam import camera as webcam
+    except ImportError:
+        try:
+            from itachi_cam import camera as webcam
+        except ImportError:
+            return None
+    return webcam
+
+
+def list_cameras(limit: int = 10):
+    webcam = _webcam_module()
+    return webcam.list_cameras(limit) if webcam is not None else []
+
+
+def _default_camera_index(cameras) -> int:
+    webcam = _webcam_module()
+    return webcam.default_camera(cameras) if webcam is not None else 0
+
+
+def choose_camera(initial_index: int | None = None, mirror: bool = True, guard=None,
+                  output_active: bool = True) -> int | None:
     """Preview camera indices 0-9 before opening the clean video output."""
     title = "Scegli webcam"
-    selected = [max(0, min(9, initial_index))]
+    cameras = list_cameras()
+    names = {cam.index: cam for cam in cameras}
+    start_index = _default_camera_index(cameras) if initial_index is None else initial_index
+    last_index = max(9, len(cameras) - 1)
+    selected = [max(0, min(last_index, start_index))]
     confirmed = [False]
     opened_index = None
     capture = None
     preview_ready = False
     read_failures = 0
+
+    def current_is_output() -> bool:
+        info = names.get(selected[0])
+        return bool(info and info.is_output and output_active)
 
     def on_mouse(event, x, y, flags, userdata):
         if event != cv2.EVENT_LBUTTONUP or not 472 <= y <= 535:
@@ -247,8 +296,8 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
         if 70 <= x <= 165:
             selected[0] = max(0, selected[0] - 1)
         elif 180 <= x <= 275:
-            selected[0] = min(9, selected[0] + 1)
-        elif 445 <= x <= 710 and preview_ready:
+            selected[0] = min(last_index, selected[0] + 1)
+        elif 445 <= x <= 710 and preview_ready and not current_is_output():
             confirmed[0] = True
 
     cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
@@ -257,13 +306,16 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
         while True:
             if guard:
                 guard()
+            loop_output = current_is_output()
             if selected[0] != opened_index:
                 if capture is not None:
                     capture.release()
-                try:
-                    capture = open_camera(selected[0], 640, 360)
-                except RuntimeError:
                     capture = None
+                if not loop_output:
+                    try:
+                        capture = open_camera(selected[0], 640, 360)
+                    except RuntimeError:
+                        capture = None
                 opened_index = selected[0]
                 preview_ready = False
                 read_failures = 0
@@ -274,7 +326,7 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
             cv2.putText(window, "0-9 o A/D cambia  |  INVIO conferma  |  R riprova", (70, 82),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.43, (179, 195, 201), 1, cv2.LINE_AA)
             cv2.rectangle(window, (69, 94), (711, 456), (111, 142, 153), 2)
-            if capture is not None:
+            if capture is not None and not loop_output:
                 ok, frame = capture.read()
                 if ok:
                     if mirror:
@@ -288,7 +340,12 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
                         capture.release()
                         capture = None
                         preview_ready = False
-            if not preview_ready:
+            if loop_output:
+                cv2.putText(window, "Questa e' la webcam VIRTUALE in uscita:", (118, 258),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.68, (90, 105, 235), 2, cv2.LINE_AA)
+                cv2.putText(window, "scegli la tua webcam reale con - / +", (138, 295),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.62, (179, 195, 201), 2, cv2.LINE_AA)
+            elif not preview_ready:
                 message = ("Attendo il segnale della webcam..." if capture is not None
                            else "Nessun segnale da questa webcam")
                 cv2.putText(window, message, (125, 277),
@@ -299,9 +356,12 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
                 cv2.rectangle(window, (left, 472), (right, 535), (111, 142, 153), 2)
                 cv2.putText(window, label, (left + 35, 516), cv2.FONT_HERSHEY_SIMPLEX,
                             1.0, (240, 245, 247), 2, cv2.LINE_AA)
-            cv2.putText(window, f"CAM {selected[0]}", (302, 514),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.72, (240, 245, 247), 2, cv2.LINE_AA)
-            button_color = (78, 132, 124) if preview_ready else (48, 54, 62)
+            info = names.get(selected[0])
+            cam_text = info.label[:20] if info else f"CAM {selected[0]}"
+            cv2.putText(window, cam_text, (288, 511),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.56 if info else 0.72, (240, 245, 247), 2, cv2.LINE_AA)
+            can_confirm = preview_ready and not loop_output
+            button_color = (78, 132, 124) if can_confirm else (48, 54, 62)
             cv2.rectangle(window, (445, 472), (710, 535), button_color, -1)
             cv2.putText(window, "USA QUESTA WEBCAM", (464, 511),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.57, (240, 245, 247), 2, cv2.LINE_AA)
@@ -311,18 +371,18 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
 
             key = cv2.waitKey(30) & 0xFF
             if ord("0") <= key <= ord("9"):
-                selected[0] = key - ord("0")
+                selected[0] = min(last_index, key - ord("0"))
             elif key in (ord("a"), ord("A")):
                 selected[0] = max(0, selected[0] - 1)
             elif key in (ord("d"), ord("D")):
-                selected[0] = min(9, selected[0] + 1)
+                selected[0] = min(last_index, selected[0] + 1)
             elif key in (ord("r"), ord("R")):
                 opened_index = None
-            elif key in (10, 13) and preview_ready:
+            elif key in (10, 13) and can_confirm:
                 confirmed[0] = True
             elif key in (ord("q"), 27):
                 return None
-            if confirmed[0] and preview_ready:
+            if confirmed[0] and can_confirm:
                 return selected[0]
             if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 return None
@@ -330,6 +390,30 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
         if capture is not None:
             capture.release()
         cv2.destroyWindow(title)
+
+
+def _even_dim(value: float) -> int:
+    rounded = max(2, int(round(value)))
+    return rounded - (rounded % 2)
+
+
+def resolve_virtual_size(args: argparse.Namespace, width: int, height: int) -> tuple[int, int]:
+    """Choose a WebRTC/browser-compatible virtual output size (default >= 1280x720)."""
+    if not hasattr(args, "virtual_width") and not hasattr(args, "virtual_height"):
+        return width, height
+    req_w = getattr(args, "virtual_width", None)
+    req_h = getattr(args, "virtual_height", None)
+    if req_w == 0 or req_h == 0:
+        return width, height
+    if req_w is not None and req_h is not None:
+        return _even_dim(req_w), _even_dim(req_h)
+    if req_w is not None:
+        return _even_dim(req_w), _even_dim(req_w * height / max(1, width))
+    if req_h is not None:
+        return _even_dim(req_h * width / max(1, height)), _even_dim(req_h)
+    if width < DEFAULT_VIRTUAL_WIDTH or height < DEFAULT_VIRTUAL_HEIGHT:
+        return DEFAULT_VIRTUAL_WIDTH, DEFAULT_VIRTUAL_HEIGHT
+    return _even_dim(width), _even_dim(height)
 
 
 def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
@@ -350,6 +434,8 @@ def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
         print(f"[Webcam] {message}\n[Webcam] Proseguo con l'anteprima locale.")
         return None
     print(f"[Webcam] Uscita virtuale attiva: {camera.device} ({width}x{height}, {args.fps:g} FPS massimi)")
+    print("[Webcam] Browser / WhatsApp Web: avvia prima VanishCam, poi apri o ricarica web.whatsapp.com "
+          "e scegli 'OBS Virtual Camera' (se scompare in Chrome, disattiva l'accelerazione grafica in Impostazioni > Sistema).")
     return camera
 
 
@@ -366,10 +452,74 @@ def virtual_camera_help(error: Exception) -> str:
             f"Dettaglio: {error}")
 
 
+def format_virtual_frame(frame: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
+    src_h, src_w = frame.shape[:2]
+    if (src_w, src_h) == (target_width, target_height):
+        return np.ascontiguousarray(frame)
+    src_aspect = src_w / max(1, src_h)
+    dst_aspect = target_width / max(1, target_height)
+    if abs(src_aspect - dst_aspect) <= 0.02:
+        resized = cv2.resize(frame, (target_width, target_height), interpolation=cv2.INTER_LINEAR)
+        return np.ascontiguousarray(resized)
+    scale = min(target_width / max(1, src_w), target_height / max(1, src_h))
+    fit_w = max(1, int(round(src_w * scale)))
+    fit_h = max(1, int(round(src_h * scale)))
+    resized = cv2.resize(frame, (fit_w, fit_h), interpolation=cv2.INTER_LINEAR)
+    canvas = np.zeros((target_height, target_width, 3), dtype=frame.dtype)
+    left = (target_width - fit_w) // 2
+    top = (target_height - fit_h) // 2
+    canvas[top : top + fit_h, left : left + fit_w] = resized
+    return canvas
+
+
 def send_virtual_frame(camera, frame: np.ndarray) -> None:
-    if frame.shape[:2] != (camera.height, camera.width):
-        frame = cv2.resize(frame, (camera.width, camera.height), interpolation=cv2.INTER_LINEAR)
-    camera.send(np.ascontiguousarray(frame))
+    prepared = format_virtual_frame(frame, camera.width, camera.height)
+    camera.send(prepared)
+
+
+class VirtualCameraKeepalive:
+    """Thread-safe wrapper that repeats the latest frame if MediaPipe or capture stalls."""
+
+    def __init__(self, camera, fps: float) -> None:
+        self.camera = camera
+        self.fps = max(1.0, float(fps))
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.last_frame: np.ndarray | None = None
+        self.last_sent = 0.0
+        self.stale_after = max(0.08, 2.0 / self.fps)
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def send(self, frame: np.ndarray) -> None:
+        prepared = format_virtual_frame(frame, self.camera.width, self.camera.height)
+        with self.lock:
+            self.last_frame = prepared
+            self.last_sent = _monotonic()
+            self.camera.send(prepared)
+
+    def _loop(self) -> None:
+        interval = 1.0 / self.fps
+        while not self.stop_event.wait(interval):
+            with self.lock:
+                if self.last_frame is None:
+                    continue
+                if _monotonic() - self.last_sent < self.stale_after:
+                    continue
+                try:
+                    self.camera.send(self.last_frame)
+                    self.last_sent = _monotonic()
+                except Exception:  # noqa: BLE001
+                    return
+
+    def sleep_until_next_frame(self) -> None:
+        self.camera.sleep_until_next_frame()
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.thread.join(timeout=1.0)
+        with self.lock:
+            self.camera.close()
 
 
 def download_models(mode: str = "normal") -> None:
@@ -950,6 +1100,9 @@ def itachi_args(args: argparse.Namespace) -> argparse.Namespace:
     for name in ("camera", "fps", "no_mirror", "fullscreen", "gesture_debug",
                  "virtual_camera", "virtual_backend", "virtual_device"):
         setattr(options, name, getattr(args, name))
+    for name in ("virtual_width", "virtual_height"):
+        if hasattr(args, name):
+            setattr(options, name, getattr(args, name))
     return options
 
 
@@ -961,6 +1114,13 @@ def run_itachi(args: argparse.Namespace, guard=None) -> int:
 
 def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=None) -> int:
     download_models(mode)
+    if getattr(args, "virtual_camera", None) is not False:
+        chosen = next((cam for cam in list_cameras() if cam.index == args.camera), None)
+        if chosen is not None and chosen.is_output:
+            raise RuntimeError(
+                f"La webcam {chosen.label} e' l'uscita virtuale dell'app: aprirla in ingresso "
+                "crea uno schermo nero. Scegli la tua webcam reale (oppure usa --no-virtual-camera)."
+            )
     capture = open_camera(args.camera, args.width, args.height)
     resources.callback(capture.release)
     capture.set(cv2.CAP_PROP_FPS, args.fps)
@@ -1023,9 +1183,11 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
 
             height, width = camera_frame.shape[:2]
             if not virtual_camera_initialized:
-                virtual_camera = open_virtual_camera(args, width, height)
+                v_width, v_height = resolve_virtual_size(args, width, height)
+                raw_virtual = open_virtual_camera(args, v_width, v_height)
                 virtual_camera_initialized = True
-                if virtual_camera is not None:
+                if raw_virtual is not None:
+                    virtual_camera = VirtualCameraKeepalive(raw_virtual, args.fps)
                     resources.callback(virtual_camera.close)
             if mode == "normal" and (dissolve_field is None or dissolve_field.shape != (height, width)):
                 dissolve_field, sparkle_noise = make_dissolve_fields(height, width)
@@ -1191,7 +1353,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
             if guard is not None:
                 guard()
             if virtual_camera is not None:
-                send_virtual_frame(virtual_camera, display)
+                virtual_camera.send(display)
             cv2.imshow(WINDOW_NAME, display)
 
             key = cv2.waitKey(1) & 0xFF
