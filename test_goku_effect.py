@@ -138,6 +138,20 @@ class GokuPoseTests(unittest.TestCase):
         self.assertTrue(detector.recognize_pose(image, 1000))
         detector.close()
 
+    def test_second_look_is_rarer_while_no_hand_is_in_sight(self):
+        face = SimpleNamespace(bounding_box=SimpleNamespace(origin_x=100, origin_y=40, width=100, height=120))
+        for hands, expected in (([], 4), ([gesture_hand(open_ring=True)], 10)):
+            looks = []
+            recognizer = GokuPoseRecognizer(
+                SimpleNamespace(detect_for_video=lambda image, ms: SimpleNamespace(hand_landmarks=hands)),
+                SimpleNamespace(detect_for_video=lambda image, ms: SimpleNamespace(detections=[face])),
+                SimpleNamespace(detect=lambda image: looks.append(1) or SimpleNamespace(hand_landmarks=[])),
+            )
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.zeros((240, 320, 3), np.uint8))
+            for index in range(10):
+                self.assertFalse(recognizer.recognize_pose(image, 1000 + index * 100))
+            self.assertEqual(len(looks), expected)
+
 
 class GokuTimingTests(unittest.TestCase):
     def test_positive_decimal_hold_times_and_reset(self):

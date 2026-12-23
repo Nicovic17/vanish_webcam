@@ -11,6 +11,11 @@ from local_app.test_video_output import predictable_loop
 
 
 class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        mac = patch.object(app, "macos")  # Never ask for the real camera.
+        mac.start()
+        self.addCleanup(mac.stop)
+
     def test_parse_default_positive_decimals_and_decimal_comma(self):
         for text,expected in (('',1),('1',1),('0.5',.5),('0.1',.1),(' 0,5 ',.5),('.1',.1),('2.5',2.5)):
             self.assertEqual(settings.parse_goku_delay(text),expected)

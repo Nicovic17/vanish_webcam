@@ -53,7 +53,8 @@ def predictable_loop(mocks, ready_at=4.0):
     capture = TimedCapture(ready_at)
     mocks.enter_context(patch.object(app, "create_background_capture", return_value=(capture, Mock())))
     mocks.enter_context(patch.object(app, "RecognitionWorker", InlineWorker))
-    mocks.enter_context(patch.object(app, "macos"))
+    macos = mocks.enter_context(patch.object(app, "macos"))
+    macos.PreviewPacer.return_value.due.return_value = True
     mocks.enter_context(patch.object(app, "set_window_title"))
     mocks.enter_context(patch.object(
         app, "capture_banner", side_effect=lambda frame, message: np.full_like(frame, 255),
@@ -109,6 +110,9 @@ class MenuTests(unittest.TestCase):
         listing = patch.object(app.webcam, "list_cameras", return_value=[])
         listing.start()
         self.addCleanup(listing.stop)
+        mac = patch.object(app, "macos")  # Never ask for the real camera.
+        mac.start()
+        self.addCleanup(mac.stop)
 
     def test_camera_selector_previews_and_switches_devices(self):
         cameras = [Mock(), Mock()]

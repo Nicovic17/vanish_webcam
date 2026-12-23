@@ -84,6 +84,56 @@ class MacCameraTests(unittest.TestCase):
         self.assertNotIn("Unity", text)
 
 
+class MacIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.macos = itachi_module("macos")
+        for name, value in (("MACOS", True),):
+            patcher = patch.object(self.macos, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_waits_for_the_answer_to_the_camera_question(self):
+        macos, ask = self.macos, MagicMock()
+        answers = [macos.NOT_DETERMINED] * 3 + [macos.AUTHORIZED]
+        with patch.object(macos, "camera_status", side_effect=answers), \
+             patch.object(macos.time, "sleep"), patch("builtins.print"):
+            macos.wait_for_camera_permission(ask)
+        ask.assert_called_once()
+
+    def test_denied_camera_explains_where_to_allow_it(self):
+        macos, ask = self.macos, MagicMock()
+        with patch.object(macos, "camera_status", return_value=macos.DENIED), \
+             self.assertRaisesRegex(RuntimeError, "Privacy & Security > Camera"):
+            macos.wait_for_camera_permission(ask)
+        ask.assert_not_called()
+
+    def test_unknown_permission_does_not_stop_the_app(self):
+        with patch.object(self.macos, "camera_status", side_effect=OSError("missing")), \
+             patch("builtins.print"):
+            self.macos.wait_for_camera_permission(MagicMock())
+
+    def drawn(self, visible, active, virtual_camera, frames=30):
+        pacer = self.macos.PreviewPacer()
+
+        def look():
+            pacer.visible, pacer.active = visible, active
+        with patch.object(pacer, "_look", side_effect=look):
+            return sum(pacer.due(index / 30, virtual_camera) for index in range(frames))
+
+    def test_preview_is_drawn_only_as_often_as_it_is_useful(self):
+        self.assertEqual(self.drawn(True, True, True), 30)
+        self.assertEqual(self.drawn(False, True, True), 30)
+        self.assertEqual(self.drawn(True, False, True), 10)
+        self.assertEqual(self.drawn(False, False, True), 2)    # Slow, but never frozen.
+        for visible in (True, False):                          # The window itself may be shared.
+            self.assertEqual(self.drawn(visible, False, False), 30)
+
+    def test_preview_is_always_drawn_when_macos_cannot_tell(self):
+        pacer = self.macos.PreviewPacer()
+        with patch.object(pacer, "_look", side_effect=OSError("missing")):
+            self.assertTrue(all(pacer.due(index / 30, True) for index in range(30)))
+
+
 class MacSoundTests(unittest.TestCase):
     def test_itachi_sound_uses_pygame_outside_windows(self):
         audio = itachi_module("audio")
@@ -121,6 +171,7 @@ class MacLauncherTests(unittest.TestCase):
         text = (ROOT / "AVVIA_LOCALE.command").read_text(encoding="utf-8")
         self.assertIn('uname -m)" != "arm64"', text)
         self.assertIn("pip install -r requirements.txt", text)
+        self.assertIn('cmp -s requirements.txt "$INSTALLED"', text)
         self.assertIn('vanish_cam.py "$@"', text)
 
     def test_windows_only_packages_are_skipped_on_mac(self):

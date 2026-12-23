@@ -68,7 +68,7 @@ Requirements: a Mac with Apple silicon (M1 or later; MediaPipe is not available 
    - If macOS says the file cannot be opened, Control-click it, choose **Open**, then **Open** again.
    - If it is not executable (for example after downloading a ZIP), run `chmod +x *.command` in this folder.
 2. Allow the camera when macOS asks. If you denied it, enable it in **System Settings > Privacy &
-   Security > Camera** for Terminal, then start again.
+   Security > Camera** for Terminal, then start again. The app waits for your answer for one minute.
 3. Everything else works as on Windows: the effect menu, the webcam choice, gestures and keys.
 
 From the Terminal you can pass the same options:
@@ -85,6 +85,9 @@ Camera**. `AVVIA_VIRTUAL.command` requires it and `AVVIA_OBS.command` starts wit
 
 Installing OBS can change the camera numbers on Mac. If `--camera` points to OBS Virtual Camera, the
 app switches to the real webcam. `--goku-delay 0.5` skips the window that asks for Goku's hold time.
+
+While another app is in front and the virtual camera is on, the preview window is drawn about ten
+times a second to save battery. The video sent to the call stays at the full frame rate.
 
 ## Controls
 

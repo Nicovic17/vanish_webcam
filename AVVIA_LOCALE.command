@@ -32,17 +32,21 @@ if [ ! -x "$PY" ]; then
   "$PYTHON" -m venv "$VENV" || fail "Impossibile creare l'ambiente Python."
 fi
 
-if ! "$PY" -c "import cv2, mediapipe, numpy, pyvirtualcam, moderngl, pygame" >/dev/null 2>&1; then
+# Install again when requirements.txt changes: an older MediaPipe imports fine and then crashes.
+INSTALLED="$VENV/requirements.installed"
+if ! cmp -s requirements.txt "$INSTALLED" \
+   || ! "$PY" -c "import cv2, mediapipe, numpy, pyvirtualcam, moderngl, pygame" >/dev/null 2>&1; then
   echo "[Vanish Lab] Installo i componenti necessari. Serve internet solo questa volta..."
-  "$PY" -m pip install --upgrade pip || fail "Aggiornamento di pip non riuscito."
+  "$PY" -m pip install --upgrade pip || echo "[Vanish Lab] pip not updated, going on with this version."
   "$PY" -m pip install -r requirements.txt || fail "Installazione dei componenti non riuscita."
+  cp requirements.txt "$INSTALLED"
 fi
 
 echo "[Vanish Lab] Avvio la webcam..."
 "$PY" vanish_cam.py "$@"
 status=$?
-# 130, 137 e 143: chiusa con Ctrl-C o da un altro programma, non e' un errore.
+# 130, 137 and 143: closed with Ctrl-C or by another program, not a failure.
 case "$status" in
   0|130|137|143) exit 0 ;;
-  *) fail "Vanish Lab si e' chiuso con un errore (codice $status)." ;;
+  *) fail "Vanish Lab stopped with an error (code $status)." ;;
 esac

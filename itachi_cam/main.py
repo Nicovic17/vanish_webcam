@@ -244,6 +244,7 @@ def open_virtual_camera(args, width: int, height: int):
         print(f"[Itachi] {message}\n[Itachi] Continuing with the preview only.")
         return None
     print(f"[Itachi] Virtual camera active: {cam.device} ({width}x{height} @ {args.fps:g} FPS)")
+    macos.warn_if_obs_is_open()
     return cam
 
 
@@ -292,6 +293,7 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     person_detector = room.PersonDetector(tracking.SEGMENTER_MODEL, tracking.PERSON_FACE_MODEL)
     capture_background = room.BackgroundCapture(person_detector)
     recognition = RecognitionWorker(lambda image, ms, mask: hands(to_mp(image), ms, mask))
+    preview_pacer = macos.PreviewPacer()
     round_number = 0  # Hands seen before an effect or a new background are ignored.
     capture_status = None
     vcam = open_virtual_camera(args, width, height)
@@ -448,7 +450,8 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
                 guard()
             if vcam is not None:
                 vcam.send(np.ascontiguousarray(output))
-            cv2.imshow(window, hud(output, status) if show_hud and status else output)
+            if preview_pacer.due(now, vcam is not None):
+                cv2.imshow(window, hud(output, status) if show_hud and status else output)
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
                 break

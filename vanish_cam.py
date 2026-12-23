@@ -112,9 +112,9 @@ GESTURE_INTERVAL_SECONDS = 0.14
 GOKU_IDLE_SECONDS = 0.10
 GOKU_ALERT_SECONDS = 1.5
 CAPTURE_MESSAGES = {
-    room.VISIBLE: "Ti vedo ancora: esci del tutto dall'inquadratura",
-    room.MOVING: "Qualcosa si muove: aspetto che la scena sia ferma",
-    room.SETTLING: "Nessuno in vista: sto fotografando lo sfondo",
+    room.VISIBLE: "I can still see you: step completely out of the frame",
+    room.MOVING: "Something is moving: waiting for a still scene",
+    room.SETTLING: "Nobody in view: capturing the background",
 }
 
 
@@ -169,7 +169,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--goku-delay", type=parse_goku_delay, default=None,
-        help="Secondi del gesto di Goku; se omesso, li chiede una finestra",
+        help="Seconds to hold Goku's gesture; if omitted, a window asks for them",
     )
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
@@ -311,7 +311,7 @@ def choose_camera(initial_index: int | None = None, mirror: bool = True, guard=N
                         capture = None
                         preview_ready = False
             if not preview_ready:
-                message = ("E' l'uscita di VanishCam: scegli l'altra webcam" if own_output
+                message = ("VanishCam's own output: pick the other webcam" if own_output
                            else "Attendo il segnale della webcam..." if capture is not None
                            else "Nessun segnale da questa webcam")
                 cv2.putText(window, message, (125, 277),
@@ -376,6 +376,7 @@ def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
         print(f"[Webcam] {message}\n[Webcam] Proseguo con l'anteprima locale.")
         return None
     print(f"[Webcam] Uscita virtuale attiva: {camera.device} ({width}x{height}, {args.fps:g} FPS massimi)")
+    macos.warn_if_obs_is_open()
     return camera
 
 
@@ -894,6 +895,10 @@ def set_window_title(text: str) -> None:
         pass  # Not available in every OpenCV build.
 
 
+def ask_for_camera() -> None:
+    cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION).release()
+
+
 def camera_outpaces(capture, fps: float) -> bool:
     """The webcam already sets the rhythm unless it is faster than the chosen FPS."""
     try:
@@ -952,6 +957,7 @@ def run(guard=None, on_mode=None) -> int:
         return self_test()
     available = edition_modes()
     macos.stay_responsive()
+    macos.wait_for_camera_permission(ask_for_camera)
     check = guard
     mode = args.mode or (available[0] if len(available) == 1 else (
         choose_mode(available, guard=check) if check else choose_mode(available)))
@@ -968,8 +974,8 @@ def run(guard=None, on_mode=None) -> int:
         wanted, cameras = args.camera, webcam.list_cameras()
         args.camera = webcam.real_camera(cameras, wanted)
         if args.camera != wanted:
-            print(f"[Webcam] La webcam {wanted} e' l'uscita di VanishCam: "
-                  f"uso {webcam.describe(cameras, args.camera)}.")
+            print(f"[Webcam] Webcam {wanted} is VanishCam's own output: "
+                  f"using {webcam.describe(cameras, args.camera)}.")
     if mode == "goku" and getattr(args, "goku_delay", None) is None:
         args.goku_delay = choose_goku_delay(guard=check) if check else choose_goku_delay()
         if args.goku_delay is None:
@@ -1071,17 +1077,18 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
     capture_status = None
     round_number = 0  # Results from before a new background are ignored.
     throttle = camera_outpaces(capture, args.fps)
+    preview_pacer = macos.PreviewPacer()
     last_gesture_report = 0.0
     started = time.perf_counter()
-    print("[Webcam] Esci dall'inquadratura: fotografo lo sfondo appena la stanza e' vuota e ferma. "
-          "Un suono ti avvisa quando puoi rientrare.")
+    print("[Webcam] Step out of the frame: the background is captured as soon as the room is empty and still. "
+          "On macOS a sound tells you when to come back.")
     if mode == "goku":
         print(f"[Webcam] Goku: due dita unite alla fronte per {goku_delay:g} secondi per sparire o riapparire. "
               "Rilascia la posa prima di ripetere il gesto.")
-        print("[Webcam] Comandi: SPAZIO nuovo sfondo, B usa lo sfondo com'e', F fullscreen, Q esci.")
+        print("[Webcam] Keys: SPACE new background, B use the scene as it is, F fullscreen, Q quit.")
     else:
-        print("[Webcam] Comandi nella finestra: SPAZIO nuovo sfondo, "
-              "B usa lo sfondo com'e', R riappari, V svanisci, F fullscreen, Q esci.")
+        print("[Webcam] Keys, in the window: SPACE new background, B use the scene as it is, "
+              "R reappear, V vanish, F fullscreen, Q quit.")
 
     try:
         while True:
@@ -1125,10 +1132,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     goku_alert_until = now + GOKU_ALERT_SECONDS
                 if args.gesture_debug and now - last_gesture_report >= (0.2 if pose else 1.0):
                     held = 0.0 if goku_gate.hold_started is None else seen_at - goku_gate.hold_started
-                    print(f"[Goku] volti={recognizer.last_face_count}, "
-                          f"mani={recognizer.last_hand_count}, posa={pose}, "
-                          f"motivo={recognizer.last_problem or '-'}, "
-                          f"tenuta={held:.2f}/{goku_gate.hold_seconds:g} s")
+                    print(f"[Goku] faces={recognizer.last_face_count}, "
+                          f"hands={recognizer.last_hand_count}, pose={pose}, "
+                          f"reason={recognizer.last_problem or '-'}, "
+                          f"held={held:.2f}/{goku_gate.hold_seconds:g} s")
                     last_gesture_report = now
                 if goku_gate.update(pose, seen_at):
                     action = "Riapparizione" if state.phase == "vanished" else "Sparizione"
@@ -1262,8 +1269,9 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
             if virtual_camera is not None:
                 send_virtual_frame(virtual_camera, display)
             # Without a virtual camera the window itself is shared: keep it clean.
-            preview = capture_banner(display, message) if message and virtual_camera is not None else display
-            cv2.imshow(WINDOW_NAME, preview)
+            if preview_pacer.due(now, virtual_camera is not None):
+                preview = capture_banner(display, message) if message and virtual_camera is not None else display
+                cv2.imshow(WINDOW_NAME, preview)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
@@ -1283,10 +1291,10 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                     goku_gate.reset()
                     goku_countdown_remaining = None
                 capture_status = None
-                print("[Webcam] Nuovo sfondo: esci dall'inquadratura.")
+                print("[Webcam] New background: step out of the frame.")
             elif key == ord("b") and state.phase == "calibrating":
                 capture_background.force()
-                print("[Webcam] Uso lo sfondo com'e', appena la scena e' ferma.")
+                print("[Webcam] Using the scene as it is, once it is still.")
             elif key == ord("r"):
                 if background is not None and mode != "goku":
                     state.phase = "ready"

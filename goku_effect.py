@@ -24,6 +24,7 @@ TRACKING_GRACE_SECONDS = 0.5
 # The hand also hides the face: reuse its last position for this long.
 FACE_MEMORY_MS = 1000
 HAND_RETRY_MS = 100
+IDLE_HAND_RETRY_MS = 250   # No hand in sight: the second look can be rarer.
 
 
 @dataclass(frozen=True)
@@ -64,10 +65,10 @@ def forehead_pose_problem(hands, faces, width: int, height: int,
                           limits: PoseLimits = START_LIMITS) -> str | None:
     """Why the pose is not accepted (shown by --gesture-debug), or None if it is."""
     if not faces:
-        return "volto non visibile"
+        return "face not visible"
     if not hands:
-        return "mano non visibile"
-    problem = "mano troppo piccola"
+        return "hand not visible"
+    problem = "hand too small"
     for hand in hands:
         if len(hand) != 21:
             continue
@@ -80,14 +81,14 @@ def forehead_pose_problem(hands, faces, width: int, height: int,
             continue
         if not (_finger_straight(points, (5, 6, 7, 8), limits.extended)
                 and _finger_straight(points, (9, 10, 11, 12), limits.extended)):
-            problem = "indice e medio piegati"
+            problem = "index and middle bent"
             continue
         if (_finger_straight(points, (13, 14, 15, 16), limits.open)
                 or _finger_straight(points, (17, 18, 19, 20), limits.open)):
-            problem = "anulare o mignolo aperti"
+            problem = "ring or pinky open"
             continue
         if np.linalg.norm(points[8] - points[12]) > palm * limits.tip_gap_palms:
-            problem = "indice e medio separati"
+            problem = "index and middle apart"
             continue
         index_direction = points[8] - points[5]
         middle_direction = points[12] - points[9]
@@ -95,9 +96,9 @@ def forehead_pose_problem(hands, faces, width: int, height: int,
             np.linalg.norm(index_direction) * np.linalg.norm(middle_direction), 1e-6,
         )
         if alignment < limits.alignment:
-            problem = "indice e medio separati"
+            problem = "index and middle apart"
             continue
-        problem = "dita fuori dalla fronte"
+        problem = "fingers off the forehead"
         for x, y, face_width, face_height in faces:
             if face_width < 30 or face_height < 30:
                 continue
@@ -192,7 +193,7 @@ class GokuPoseRecognizer:
             self._faces = []
         if not self._faces:
             self.last_hand_count = 0
-            self.last_problem = "volto non visibile"
+            self.last_problem = "face not visible"
             return False
         hands = self.hand_detector.detect_for_video(image, timestamp_ms).hand_landmarks
         self.last_hand_count = len(hands)
@@ -201,7 +202,6 @@ class GokuPoseRecognizer:
             return True
         if self.fallback_hand_detector is None or timestamp_ms < self._next_retry_ms:
             return False
-        self._next_retry_ms = timestamp_ms + HAND_RETRY_MS
         x, y, width, height = max(self._faces, key=lambda face: face[2] * face[3])
         left = max(0, round(x - width * 0.55))
         top = max(0, round(y - height * 0.40))
@@ -215,6 +215,8 @@ class GokuPoseRecognizer:
         )
         recovered = self.fallback_hand_detector.detect(crop).hand_landmarks
         self.last_hand_count = max(self.last_hand_count, len(recovered))
+        self._next_retry_ms = timestamp_ms + (
+            HAND_RETRY_MS if self.last_hand_count else IDLE_HAND_RETRY_MS)
         mapped = [
             [SimpleNamespace(
                 x=(left + point.x * crop.width) / image.width,
