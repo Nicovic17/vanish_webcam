@@ -58,6 +58,11 @@ local_app\AVVIA_VIRTUAL.bat --virtual-backend unitycapture
 
 OBS has only one virtual camera. Do not use it as both an OBS input and output at the same time. See the [pyvirtualcam documentation](https://github.com/letmaik/pyvirtualcam#supported-virtual-cameras).
 
+### WhatsApp Web and WhatsApp Desktop (Windows)
+
+- **WhatsApp Web (Chrome / Edge):** By default the virtual camera outputs standard **1280x720 @ 30 FPS** (`--virtual-width` / `--virtual-height`, `0` to match the webcam) with continuous frame keepalive so browsers do not drop it. Start VanishCam **before** opening or reloading `web.whatsapp.com`, allow camera access, and select **OBS Virtual Camera** in the browser's camera settings (`chrome://settings/content/camera` or `edge://settings/content/camera`) if WhatsApp Web tries to use your physical webcam. If **OBS Virtual Camera** disappears or turns black in Chrome, disable **"Use graphics acceleration when available"** in browser **Settings > System** and restart the browser.
+- **WhatsApp Desktop (Microsoft Store app):** Windows Store apps only list Media Foundation / hardware cameras and ignore DirectShow-only virtual cameras such as OBS Virtual Camera and Unity Capture. To use VanishCam in WhatsApp Desktop, route **OBS Virtual Camera** (or **Webcam - Anteprima** via `AVVIA_OBS.bat`) through a Media Foundation-compatible bridge such as SplitCam, ManyCam, or DroidCam Virtual Output.
+
 ## macOS
 
 Requirements: a Mac with Apple silicon (M1 or later; MediaPipe is not available for Intel Macs) and
