@@ -10,23 +10,65 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+try:
+    from .itachi_cam.blend import blend
+except ImportError:
+    from itachi_cam.blend import blend
+
 
 HOLD_SECONDS = 1.0
 TELEPORT_SECONDS = 0.25
 SNAP_SECONDS = 0.045
-TRACKING_GRACE_SECONDS = 0.25
+# A hand on the forehead is often lost for a few frames: keep the hold alive.
+TRACKING_GRACE_SECONDS = 0.5
+# The hand also hides the face: reuse its last position for this long.
+FACE_MEMORY_MS = 1000
+HAND_RETRY_MS = 100
+IDLE_HAND_RETRY_MS = 250   # No hand in sight: the second look can be rarer.
 
 
-def _finger_straight(points: np.ndarray, joints: tuple[int, int, int, int]) -> bool:
+@dataclass(frozen=True)
+class PoseLimits:
+    # Fingertips pressed on the forehead bend a little, so index and middle only
+    # need to be mostly extended; ring and pinky reject the pose when fully open.
+    extended: float = 0.62
+    open: float = 0.80
+    tip_gap_palms: float = 0.65
+    alignment: float = 0.75
+    # With a fringe the fingertips rest on the hair, well above the face box.
+    forehead_top: float = 0.40
+    forehead_bottom: float = 0.46
+    forehead_side: float = 0.18
+
+
+START_LIMITS = PoseLimits()
+# The landmarks of a still hand jitter: once the pose has been recognised, a
+# slightly less exact one keeps it going instead of restarting the countdown.
+KEEP_LIMITS = PoseLimits(extended=0.50, open=0.92, tip_gap_palms=0.85, alignment=0.60,
+                         forehead_top=0.60, forehead_bottom=0.56, forehead_side=0.30)
+KEEP_MS = 400
+
+
+def _finger_straight(points: np.ndarray, joints: tuple[int, int, int, int], ratio: float) -> bool:
     chain = points[list(joints)]
     length = np.linalg.norm(np.diff(chain, axis=0), axis=1).sum()
-    return length > 1e-6 and np.linalg.norm(chain[-1] - chain[0]) / length > 0.76
+    return length > 1e-6 and np.linalg.norm(chain[-1] - chain[0]) / length > ratio
 
 
-def fingers_on_forehead(hands, faces, width: int, height: int) -> bool:
+def fingers_on_forehead(hands, faces, width: int, height: int,
+                        limits: PoseLimits = START_LIMITS) -> bool:
     """Match joined, extended index/middle fingertips to a detected forehead."""
-    if not faces or not hands:
-        return False
+    return forehead_pose_problem(hands, faces, width, height, limits) is None
+
+
+def forehead_pose_problem(hands, faces, width: int, height: int,
+                          limits: PoseLimits = START_LIMITS) -> str | None:
+    """Why the pose is not accepted (shown by --gesture-debug), or None if it is."""
+    if not faces:
+        return "face not visible"
+    if not hands:
+        return "hand not visible"
+    problem = "hand too small"
     for hand in hands:
         if len(hand) != 21:
             continue
@@ -37,34 +79,40 @@ def fingers_on_forehead(hands, faces, width: int, height: int) -> bool:
                    np.linalg.norm(points[0] - points[9]))
         if palm < 10:
             continue
-        if not (_finger_straight(points, (5, 6, 7, 8))
-                and _finger_straight(points, (9, 10, 11, 12))):
+        if not (_finger_straight(points, (5, 6, 7, 8), limits.extended)
+                and _finger_straight(points, (9, 10, 11, 12), limits.extended)):
+            problem = "index and middle bent"
             continue
-        if _finger_straight(points, (13, 14, 15, 16)) or _finger_straight(points, (17, 18, 19, 20)):
+        if (_finger_straight(points, (13, 14, 15, 16), limits.open)
+                or _finger_straight(points, (17, 18, 19, 20), limits.open)):
+            problem = "ring or pinky open"
             continue
-        if np.linalg.norm(points[8] - points[12]) > palm * 0.52:
+        if np.linalg.norm(points[8] - points[12]) > palm * limits.tip_gap_palms:
+            problem = "index and middle apart"
             continue
         index_direction = points[8] - points[5]
         middle_direction = points[12] - points[9]
         alignment = np.dot(index_direction, middle_direction) / max(
             np.linalg.norm(index_direction) * np.linalg.norm(middle_direction), 1e-6,
         )
-        if alignment < 0.75:
+        if alignment < limits.alignment:
+            problem = "index and middle apart"
             continue
+        problem = "fingers off the forehead"
         for x, y, face_width, face_height in faces:
             if face_width < 30 or face_height < 30:
                 continue
-            # BlazeFace's box encloses the upper face; allow a little room at
+            # BlazeFace's box encloses the upper face; allow some room at
             # the hairline and temples for either hand and camera mirroring.
             forehead = (
-                x - 0.18 * face_width, x + 1.18 * face_width,
-                y - 0.16 * face_height, y + 0.46 * face_height,
+                x - limits.forehead_side * face_width, x + (1 + limits.forehead_side) * face_width,
+                y - limits.forehead_top * face_height, y + limits.forehead_bottom * face_height,
             )
             tips = points[[8, 12]]
             if (np.all((tips[:, 0] >= forehead[0]) & (tips[:, 0] <= forehead[1]))
                     and np.all((tips[:, 1] >= forehead[2]) & (tips[:, 1] <= forehead[3]))):
-                return True
-    return False
+                return None
+    return problem
 
 
 @dataclass
@@ -119,11 +167,19 @@ class GokuPoseRecognizer:
         self.fallback_hand_detector = fallback_hand_detector
         self.last_hand_count = 0
         self.last_face_count = 0
+        self.last_problem: str | None = None
         self._faces = []
         self._face_seen_ms = -1000
         self._next_retry_ms = 0
+        self._pose_ms: int | None = None
 
     def recognize_pose(self, image, timestamp_ms: int) -> bool:
+        keeping = self._pose_ms is not None and timestamp_ms - self._pose_ms <= KEEP_MS
+        found = self._find_pose(image, timestamp_ms, KEEP_LIMITS if keeping else START_LIMITS)
+        self._pose_ms = timestamp_ms if found else self._pose_ms
+        return found
+
+    def _find_pose(self, image, timestamp_ms: int, limits: PoseLimits) -> bool:
         detected = self.face_detector.detect_for_video(image, timestamp_ms).detections
         self.last_face_count = len(detected)
         if detected:
@@ -133,18 +189,19 @@ class GokuPoseRecognizer:
                 for box in (detection.bounding_box,)
             ]
             self._face_seen_ms = timestamp_ms
-        elif timestamp_ms - self._face_seen_ms > 250:
+        elif timestamp_ms - self._face_seen_ms > FACE_MEMORY_MS:
             self._faces = []
         if not self._faces:
             self.last_hand_count = 0
+            self.last_problem = "face not visible"
             return False
         hands = self.hand_detector.detect_for_video(image, timestamp_ms).hand_landmarks
         self.last_hand_count = len(hands)
-        if fingers_on_forehead(hands, self._faces, image.width, image.height):
+        self.last_problem = forehead_pose_problem(hands, self._faces, image.width, image.height, limits)
+        if self.last_problem is None:
             return True
         if self.fallback_hand_detector is None or timestamp_ms < self._next_retry_ms:
             return False
-        self._next_retry_ms = timestamp_ms + 300
         x, y, width, height = max(self._faces, key=lambda face: face[2] * face[3])
         left = max(0, round(x - width * 0.55))
         top = max(0, round(y - height * 0.40))
@@ -158,6 +215,8 @@ class GokuPoseRecognizer:
         )
         recovered = self.fallback_hand_detector.detect(crop).hand_landmarks
         self.last_hand_count = max(self.last_hand_count, len(recovered))
+        self._next_retry_ms = timestamp_ms + (
+            HAND_RETRY_MS if self.last_hand_count else IDLE_HAND_RETRY_MS)
         mapped = [
             [SimpleNamespace(
                 x=(left + point.x * crop.width) / image.width,
@@ -165,7 +224,10 @@ class GokuPoseRecognizer:
             ) for point in hand]
             for hand in recovered
         ]
-        return fingers_on_forehead(mapped, self._faces, image.width, image.height)
+        if mapped:
+            self.last_problem = forehead_pose_problem(
+                mapped, self._faces, image.width, image.height, limits)
+        return self.last_problem is None
 
     def close(self) -> None:
         try:
@@ -211,23 +273,16 @@ class GokuTeleport:
             self.streaks.append((line_x, start_y, length, 2 if index % 6 == 0 else 1,
                                  index % 4 == 0))
         area = np.s_[y:y + height, x:x + width]
-        alpha = mask[area][:, :, None]
-        self.visible[area] = (
-            frame[area].astype(np.float32) * alpha
-            + background[area].astype(np.float32) * (1.0 - alpha)
-        ).astype(np.uint8)
+        self.visible[area] = blend(frame[area], background[area], mask[area])
         outline = cv2.morphologyEx(
             (mask > 0.42).astype(np.uint8), cv2.MORPH_GRADIENT,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
         )
         shifted = np.zeros_like(outline)
         shifted[:, 5:] = outline[:, :-5]
-        self.ghost[shifted > 0] = np.clip(
-            self.ghost[shifted > 0].astype(np.int16) + (78, 67, 42), 0, 255,
-        ).astype(np.uint8)
-        self.visible[outline > 0] = np.clip(
-            self.visible[outline > 0].astype(np.int16) + (45, 35, 20), 0, 255,
-        ).astype(np.uint8)
+        # Saturated additions limited to the outline.
+        cv2.add(self.ghost, (78, 67, 42, 0), dst=self.ghost, mask=shifted)
+        cv2.add(self.visible, (45, 35, 20, 0), dst=self.visible, mask=outline)
 
     def render(self, background: np.ndarray, age: float, appearing: bool) -> np.ndarray:
         if age >= TELEPORT_SECONDS:

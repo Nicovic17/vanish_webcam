@@ -1,5 +1,6 @@
 import argparse
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,47 @@ def arguments(**overrides):
     )
     values.update(overrides)
     return argparse.Namespace(**values)
+
+
+class TimedCapture:
+    """Stands in for BackgroundCapture: the room is empty from ``ready_at`` on."""
+
+    def __init__(self, ready_at=4.0):
+        self.ready_at, self.status = ready_at, app.room.VISIBLE
+        self.resets = 0
+
+    def update(self, frame, now):
+        return frame.copy() if now >= self.ready_at else None
+
+    def reset(self):
+        self.resets += 1
+
+    def force(self):
+        self.ready_at = 0.0
+
+
+class InlineWorker(app.RecognitionWorker):
+    """Recognise on the spot, so that every mocked frame has a known result."""
+
+    def submit(self, context, *args):
+        future = Future()
+        future.set_result(self.recognize(*args))
+        self.pending = future, context
+
+
+def predictable_loop(mocks, ready_at=4.0):
+    """Replace what depends on models, threads and macOS in ``run_camera``."""
+    capture = TimedCapture(ready_at)
+    mocks.enter_context(patch.object(app, "create_background_capture", return_value=(capture, Mock())))
+    mocks.enter_context(patch.object(app, "RecognitionWorker", InlineWorker))
+    macos = mocks.enter_context(patch.object(app, "macos"))
+    macos.PreviewPacer.return_value.due.return_value = True
+    mocks.enter_context(patch.object(app, "set_window_title"))
+    mocks.enter_context(patch.object(
+        app, "capture_banner", side_effect=lambda frame, message: np.full_like(frame, 255),
+    ))
+    mocks.enter_context(patch.object(app.webcam, "list_cameras", return_value=[]))
+    return capture
 
 
 class VirtualCameraTests(unittest.TestCase):
@@ -64,6 +106,14 @@ class VirtualCameraTests(unittest.TestCase):
 
 
 class MenuTests(unittest.TestCase):
+    def setUp(self):
+        listing = patch.object(app.webcam, "list_cameras", return_value=[])
+        listing.start()
+        self.addCleanup(listing.stop)
+        mac = patch.object(app, "macos")  # Never ask for the real camera.
+        mac.start()
+        self.addCleanup(mac.stop)
+
     def test_camera_selector_previews_and_switches_devices(self):
         cameras = [Mock(), Mock()]
         for camera in cameras:
@@ -184,7 +234,8 @@ class VideoLoopTests(unittest.TestCase):
                 app, "person_mask", return_value=np.ones((24, 40), np.float32),
             ))
             mocks.enter_context(patch.object(app, "recognize_gesture", return_value=gesture))
-            times = (0, 0, 0.1, 4.1, 4.3, 4.35, 5.0, 5.02, 8.2, 8.23)
+            times = (0, 0.1, 4.1, 4.3, 4.35, 5.0, 5.02, 8.2, 8.23)
+            predictable_loop(mocks)
             mocks.enter_context(patch.object(app.time, "perf_counter", side_effect=times))
             mocks.enter_context(patch.object(app.cv2, "namedWindow"))
             mocks.enter_context(patch.object(app.cv2, "resizeWindow"))
@@ -210,12 +261,14 @@ class VideoLoopTests(unittest.TestCase):
                 segment.assert_called_once()  # Una sola acquisizione della sagoma.
         return frames, camera, displayed
 
-    def test_preview_and_virtual_output_are_clean_in_all_phases(self):
+    def test_virtual_output_is_clean_in_all_phases(self):
         frames, camera, displayed = self.run_mock_video()
         self.assertEqual(len(displayed), 5)
-        for sent, preview in zip(camera.send.call_args_list, displayed):
+        # Only the preview carries the instructions, and only without a background.
+        np.testing.assert_array_equal(camera.send.call_args_list[0].args[0], frames[0])
+        self.assertTrue((displayed[0] == 255).all())
+        for sent, preview in zip(camera.send.call_args_list[1:], displayed[1:]):
             np.testing.assert_array_equal(sent.args[0], preview)
-        np.testing.assert_array_equal(displayed[0], frames[0])  # Calibrazione.
         np.testing.assert_array_equal(displayed[2], frames[2])  # Pronto.
         np.testing.assert_array_equal(displayed[4], frames[1])  # Sparito: solo sfondo.
 
@@ -233,7 +286,7 @@ class VideoLoopTests(unittest.TestCase):
         self.assertTrue(np.any(displayed[2] != frames[2]))  # Parte subito.
         self.assertTrue(np.any(displayed[3] != frames[3]))  # Corpo si dissolve.
         np.testing.assert_array_equal(displayed[4], frames[1])
-        for sent, preview in zip(camera.send.call_args_list, displayed):
+        for sent, preview in zip(camera.send.call_args_list[1:], displayed[1:]):
             np.testing.assert_array_equal(sent.args[0], preview)
 
     def test_all_devices_close_on_send_error(self):
@@ -278,6 +331,7 @@ class VideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=camera))
             masks = mocks.enter_context(patch.object(app, "person_mask", return_value=mask))
             sound_factory = mocks.enter_context(patch.object(app, "VanishSound", return_value=sound))
+            predictable_loop(mocks)
             mocks.enter_context(patch.object(app.time, "perf_counter", side_effect=lambda: clock[0]))
             mocks.enter_context(patch.object(app.cv2, "namedWindow"))
             mocks.enter_context(patch.object(app.cv2, "resizeWindow"))
@@ -303,7 +357,7 @@ class VideoLoopTests(unittest.TestCase):
         np.testing.assert_array_equal(displayed[14], frames[1])
         np.testing.assert_array_equal(displayed[16], frames[1])
         np.testing.assert_array_equal(displayed[29][40, 60], frames[29][40, 60])
-        for sent, preview in zip(camera.send.call_args_list, displayed):
+        for sent, preview in zip(camera.send.call_args_list[1:], displayed[1:]):
             np.testing.assert_array_equal(sent.args[0], preview)
 
 

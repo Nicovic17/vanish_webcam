@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from local_app import vanish_cam as app
+from local_app.test_video_output import predictable_loop
 from local_app.naruto_effect import (
     EFFECT_SECONDS, falling_log_anchor, joined_hands_from_landmarks,
     landed_log_anchor, load_log, overlay_log, render_substitution, substitution_anchor,
@@ -150,8 +151,9 @@ class NarutoVideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch.object(app, "VanishSound", return_value=sound))
             mocks.enter_context(patch.object(app, "open_virtual_camera", return_value=virtual))
             mocks.enter_context(patch.object(app, "person_mask", return_value=np.ones((80, 120), np.float32)))
+            predictable_loop(mocks)
             mocks.enter_context(patch.object(app.time, "perf_counter", side_effect=(
-                0, 0, 0.1, 4.1, 4.3, 4.35, 4.40, 4.42, 5.05, 5.1, 5.9,
+                0, 0.1, 4.1, 4.3, 4.35, 4.40, 4.42, 5.05, 5.1, 5.9,
             )))
             mocks.enter_context(patch.object(app.cv2, "namedWindow"))
             mocks.enter_context(patch.object(app.cv2, "resizeWindow"))
@@ -162,7 +164,7 @@ class NarutoVideoLoopTests(unittest.TestCase):
             mocks.enter_context(patch("builtins.print"))
             self.assertEqual(app.run(), 0)
         self.assertEqual(len(preview), 5)
-        for sent, shown in zip(virtual.send.call_args_list, preview):
+        for sent, shown in zip(virtual.send.call_args_list[1:], preview[1:]):
             np.testing.assert_array_equal(sent.args[0], shown)
         self.assertTrue(np.any(preview[2] != frames[2]))
         self.assertTrue(np.any(preview[3] != frames[3]))

@@ -27,7 +27,10 @@ from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 try:
-    from .goku_settings import choose_goku_delay
+    from .itachi_cam import background as room, camera as webcam, macos
+    from .itachi_cam.blend import blend
+    from .itachi_cam.worker import RecognitionWorker
+    from .goku_settings import choose_goku_delay, parse_goku_delay
     from .goku_effect import (
         GokuGestureGate, GokuPoseRecognizer, GokuTeleport, HOLD_SECONDS,
         TELEPORT_SECONDS,
@@ -39,7 +42,10 @@ try:
     )
     from .vanish_sound import SOUND_PATH, TELEPORT_SOUND_PATH, VanishSound
 except ImportError:
-    from goku_settings import choose_goku_delay
+    from itachi_cam import background as room, camera as webcam, macos
+    from itachi_cam.blend import blend
+    from itachi_cam.worker import RecognitionWorker
+    from goku_settings import choose_goku_delay, parse_goku_delay
     from goku_effect import (
         GokuGestureGate, GokuPoseRecognizer, GokuTeleport, HOLD_SECONDS,
         TELEPORT_SECONDS,
@@ -99,16 +105,22 @@ MODEL_URLS = {
     ),
 }
 
-CALIBRATION_SECONDS = 4.0
-BACKGROUND_SAMPLE_SECONDS = 0.55
 VANISH_SECONDS = 3.6
 GESTURE_INTERVAL_SECONDS = 0.14
+# Goku looks for a hand on the forehead ten times a second, and as often as the
+# Mac can while one is there: brief misses then no longer restart the countdown.
+GOKU_IDLE_SECONDS = 0.10
+GOKU_ALERT_SECONDS = 1.5
+CAPTURE_MESSAGES = {
+    room.VISIBLE: "I can still see you: step completely out of the frame",
+    room.MOVING: "Something is moving: waiting for a still scene",
+    room.SETTLING: "Nobody in view: capturing the background",
+}
 
 
 @dataclass
 class AppState:
     phase: str = "calibrating"
-    calibration_started: float = 0.0
     vanish_started: float | None = None
     last_gesture_check: float = 0.0
     fullscreen: bool = False
@@ -154,6 +166,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--gesture-debug", action="store_true",
         help="Stampa nel terminale lo stato del riconoscimento (senza scritte nel video)",
+    )
+    parser.add_argument(
+        "--goku-delay", type=parse_goku_delay, default=None,
+        help="Seconds to hold Goku's gesture; if omitted, a window asks for them",
     )
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
@@ -231,9 +247,13 @@ def choose_mode(available: tuple[str, ...] | None = None, guard=None) -> str | N
         cv2.destroyWindow(title)
 
 
-def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> int | None:
+def choose_camera(initial_index: int | None = None, mirror: bool = True, guard=None) -> int | None:
     """Preview camera indices 0-9 before opening the clean video output."""
     title = "Scegli webcam"
+    cameras = webcam.list_cameras()
+    names = {camera.index: camera for camera in cameras}
+    if initial_index is None:
+        initial_index = webcam.default_camera(cameras)
     selected = [max(0, min(9, initial_index))]
     confirmed = [False]
     opened_index = None
@@ -257,11 +277,13 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
         while True:
             if guard:
                 guard()
+            info = names.get(selected[0])
+            own_output = info is not None and info.is_output
             if selected[0] != opened_index:
                 if capture is not None:
                     capture.release()
                 try:
-                    capture = open_camera(selected[0], 640, 360)
+                    capture = None if own_output else open_camera(selected[0], 640, 360)
                 except RuntimeError:
                     capture = None
                 opened_index = selected[0]
@@ -289,7 +311,8 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
                         capture = None
                         preview_ready = False
             if not preview_ready:
-                message = ("Attendo il segnale della webcam..." if capture is not None
+                message = ("VanishCam's own output: pick the other webcam" if own_output
+                           else "Attendo il segnale della webcam..." if capture is not None
                            else "Nessun segnale da questa webcam")
                 cv2.putText(window, message, (125, 277),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.72, (179, 195, 201), 2, cv2.LINE_AA)
@@ -301,6 +324,9 @@ def choose_camera(initial_index: int = 0, mirror: bool = True, guard=None) -> in
                             1.0, (240, 245, 247), 2, cv2.LINE_AA)
             cv2.putText(window, f"CAM {selected[0]}", (302, 514),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.72, (240, 245, 247), 2, cv2.LINE_AA)
+            if info is not None:
+                cv2.putText(window, info.name[:52], (70, 552), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.43, (179, 195, 201), 1, cv2.LINE_AA)
             button_color = (78, 132, 124) if preview_ready else (48, 54, 62)
             cv2.rectangle(window, (445, 472), (710, 535), button_color, -1)
             cv2.putText(window, "USA QUESTA WEBCAM", (464, 511),
@@ -350,6 +376,7 @@ def open_virtual_camera(args: argparse.Namespace, width: int, height: int):
         print(f"[Webcam] {message}\n[Webcam] Proseguo con l'anteprima locale.")
         return None
     print(f"[Webcam] Uscita virtuale attiva: {camera.device} ({width}x{height}, {args.fps:g} FPS massimi)")
+    macos.warn_if_obs_is_open()
     return camera
 
 
@@ -376,8 +403,6 @@ def download_models(mode: str = "normal") -> None:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     for destination, url in MODEL_URLS.items():
         if mode in ("naruto", "goku", "itachi") and destination == GESTURE_MODEL:
-            continue
-        if mode != "goku" and destination == FACE_MODEL:
             continue
         if destination.exists() and destination.stat().st_size > 100_000:
             continue
@@ -564,14 +589,6 @@ def person_mask(
     return np.clip((resized - 0.12) / 0.68, 0.0, 1.0)
 
 
-def alpha_composite(person: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-    alpha_3 = alpha[:, :, None]
-    return (
-        person.astype(np.float32) * alpha_3
-        + background.astype(np.float32) * (1.0 - alpha_3)
-    ).astype(np.uint8)
-
-
 def apply_dissolve(
     frame: np.ndarray,
     background: np.ndarray,
@@ -581,41 +598,38 @@ def apply_dissolve(
     sparkle_noise: np.ndarray,
 ) -> np.ndarray:
     if progress <= 0.002:
-        return alpha_composite(frame, background, mask)
+        return blend(frame, background, mask)
     if progress >= 0.999:
         return background.copy()
 
-    points = cv2.findNonZero((mask > 0.01).astype(np.uint8))
-    if points is None:
+    x, y, width, height = cv2.boundingRect(cv2.compare(mask, 0.01, cv2.CMP_GT))
+    if width == 0:
         return background.copy()
-    x, y, width, height = cv2.boundingRect(points)
     left, top = max(0, x - 18), max(0, y - 18)
     right = min(mask.shape[1], x + width + 18)
     bottom = min(mask.shape[0], y + height + 18)
     area = np.s_[top:bottom, left:right]
     mask = mask[area]
     field = field[area]
-    sparkle_noise = sparkle_noise[area]
     eased = ease_in_out_cubic(progress)
-    survival = smoothstep(eased - 0.055, eased + 0.055, field)
-    alpha = mask * survival
-    output = alpha_composite(frame[area], background[area], alpha)
-    edge = (
-        (np.abs(field - eased) < 0.018)
-        & (mask > 0.48)
-        & (sparkle_noise > 0.54)
-    ).astype(np.float32)
-    glow = cv2.GaussianBlur(edge, (0, 0), sigmaX=5.0, sigmaY=5.0)
-    glow = np.clip(glow * 5.0 + edge, 0.0, 1.0)[:, :, None]
-    cyan = np.full_like(output, (255, 228, 92), dtype=np.uint8)
-    result = np.clip(
-        output.astype(np.float32) * (1.0 - glow * 0.8)
-        + cyan.astype(np.float32) * glow * 0.8,
-        0,
-        255,
-    ).astype(np.uint8)
     canvas = background.copy()
-    canvas[area] = result
+    canvas[area] = blend(
+        frame[area], background[area],
+        cv2.multiply(mask, smoothstep(eased - 0.055, eased + 0.055, field)),
+    )
+    # The glow follows a thin edge: work only on the rows it can reach.
+    edge = cv2.inRange(field, eased - 0.018, eased + 0.018)
+    edge &= cv2.compare(mask, 0.48, cv2.CMP_GT)
+    edge &= cv2.compare(sparkle_noise[area], 0.54, cv2.CMP_GT)
+    _, y, _, height = cv2.boundingRect(edge)
+    if height == 0:
+        return canvas
+    rows = slice(max(0, y - 18), y + height + 18)
+    edge = edge[rows].astype(np.float32) / 255.0
+    glow = cv2.GaussianBlur(edge, (0, 0), sigmaX=5.0, sigmaY=5.0)
+    glow = np.clip(glow * 5.0 + edge, 0.0, 1.0)
+    target = canvas[area][rows]
+    target[:] = blend(np.full_like(target, (255, 228, 92)), target, glow * 0.8)
     return canvas
 
 
@@ -852,6 +866,47 @@ def start_naruto_on_join(state: AppState, joined: bool, now: float) -> bool:
     return False
 
 
+def to_mp_image(frame: np.ndarray) -> mp.Image:
+    return mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+
+def create_background_capture() -> tuple[room.BackgroundCapture, room.PersonDetector]:
+    detector = room.PersonDetector(SEGMENTER_MODEL, FACE_MODEL)
+    return room.BackgroundCapture(detector), detector
+
+
+def capture_banner(frame: np.ndarray, message: str) -> np.ndarray:
+    """Instructions for the preview only; the virtual camera never receives them."""
+    height, width = frame.shape[:2]
+    output = frame.copy()
+    bar = output[height - max(24, height // 9):]
+    bar[:] = bar // 4
+    scale = width / 1280
+    cv2.putText(output, message, (round(28 * scale), height - round(28 * scale)),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.05 * scale, (245, 247, 240),
+                max(1, round(2 * scale)), cv2.LINE_AA)
+    return output
+
+
+def set_window_title(text: str) -> None:
+    try:
+        cv2.setWindowTitle(WINDOW_NAME, text)
+    except cv2.error:
+        pass  # Not available in every OpenCV build.
+
+
+def ask_for_camera() -> None:
+    cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION).release()
+
+
+def camera_outpaces(capture, fps: float) -> bool:
+    """The webcam already sets the rhythm unless it is faster than the chosen FPS."""
+    try:
+        return float(capture.get(cv2.CAP_PROP_FPS)) > fps + 1.0
+    except (TypeError, ValueError):
+        return True
+
+
 def set_fullscreen(enabled: bool) -> None:
     mode = cv2.WINDOW_FULLSCREEN if enabled else cv2.WINDOW_NORMAL
     cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, mode)
@@ -860,13 +915,13 @@ def set_fullscreen(enabled: bool) -> None:
 def self_test() -> int:
     """Check bundled resources and model initialization without opening a webcam."""
     modes = edition_modes()
-    required = [SEGMENTER_MODEL]
+    required = [SEGMENTER_MODEL, FACE_MODEL]
     if any(mode in modes for mode in ("normal", "particles")):
         required.append(GESTURE_MODEL)
     if any(mode in modes for mode in ("naruto", "goku", "itachi")):
         required.append(HAND_MODEL)
     if "goku" in modes:
-        required.extend((FACE_MODEL, TELEPORT_SOUND_PATH))
+        required.append(TELEPORT_SOUND_PATH)
     if "itachi" in modes:
         required.append(ITACHI_FACE_MODEL)
     if "naruto" in modes:
@@ -901,6 +956,8 @@ def run(guard=None, on_mode=None) -> int:
     if getattr(args, "self_test", False):
         return self_test()
     available = edition_modes()
+    macos.stay_responsive()
+    macos.wait_for_camera_permission(ask_for_camera)
     check = guard
     mode = args.mode or (available[0] if len(available) == 1 else (
         choose_mode(available, guard=check) if check else choose_mode(available)))
@@ -913,7 +970,13 @@ def run(guard=None, on_mode=None) -> int:
                        if check else choose_camera(mirror=not args.no_mirror))
         if args.camera is None:
             return 0
-    if mode == "goku":
+    elif args.virtual_camera is not False:
+        wanted, cameras = args.camera, webcam.list_cameras()
+        args.camera = webcam.real_camera(cameras, wanted)
+        if args.camera != wanted:
+            print(f"[Webcam] Webcam {wanted} is VanishCam's own output: "
+                  f"using {webcam.describe(cameras, args.camera)}.")
+    if mode == "goku" and getattr(args, "goku_delay", None) is None:
         args.goku_delay = choose_goku_delay(guard=check) if check else choose_goku_delay()
         if args.goku_delay is None:
             return 0
@@ -939,6 +1002,7 @@ def itachi_app():
     tracking.SEGMENTER_MODEL = SEGMENTER_MODEL
     tracking.HAND_MODEL = HAND_MODEL
     tracking.FACE_MODEL = ITACHI_FACE_MODEL
+    tracking.PERSON_FACE_MODEL = FACE_MODEL
     return itachi_main
 
 
@@ -969,21 +1033,32 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
     resources.callback(recognizer.close)
     log_sprite = load_log() if mode == "naruto" else None
     sound_path = {"naruto": SOUND_PATH, "goku": TELEPORT_SOUND_PATH}.get(mode)
+    capture_background, person_detector = create_background_capture()
+    resources.callback(person_detector.close)
+
+    def recognize(frame, timestamp_ms):
+        image = to_mp_image(frame)
+        if mode == "goku":
+            return recognizer.recognize_pose(image, timestamp_ms)
+        if mode == "naruto":
+            return recognizer.recognize_joined_hands(image, timestamp_ms)
+        return recognize_gesture(recognizer, image, timestamp_ms)
+
+    recognition = RecognitionWorker(recognize)
+    resources.callback(recognition.close)  # Before the models it is using.
     vanish_sound = VanishSound(sound_path) if sound_path is not None else None
     if vanish_sound is not None:
         resources.callback(vanish_sound.close)
     resources.callback(cv2.destroyAllWindows)
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, args.width, args.height)
+    macos.bring_to_front()
 
-    state = AppState(
-        calibration_started=time.perf_counter(), fullscreen=args.fullscreen
-    )
+    state = AppState(fullscreen=args.fullscreen)
     if state.fullscreen:
         set_fullscreen(True)
 
     background: np.ndarray | None = None
-    background_samples: list[np.ndarray] = []
     last_mask: np.ndarray | None = None
     last_mask_at = float("-inf")
     dissolve_field: np.ndarray | None = None
@@ -993,22 +1068,27 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
     vanished_frame: np.ndarray | None = None
     particle_effect: ParticleEffect | None = None
     goku_effect: GokuTeleport | None = None
-    goku_delay = getattr(args,"goku_delay",HOLD_SECONDS)
+    goku_delay = getattr(args, "goku_delay", None) or HOLD_SECONDS
+    goku_alert_until = float("-inf")
     goku_gate = GokuGestureGate(hold_seconds=goku_delay) if mode == "goku" else None
     goku_countdown_remaining: float | None = None
     virtual_camera = None
     virtual_camera_initialized = False
-    calibration_remaining = None
+    capture_status = None
+    round_number = 0  # Results from before a new background are ignored.
+    throttle = camera_outpaces(capture, args.fps)
+    preview_pacer = macos.PreviewPacer()
     last_gesture_report = 0.0
     started = time.perf_counter()
-    print("[Webcam] Esci dall'inquadratura per 4 secondi: acquisisco lo sfondo.")
+    print("[Webcam] Step out of the frame: the background is captured as soon as the room is empty and still. "
+          "On macOS a sound tells you when to come back.")
     if mode == "goku":
         print(f"[Webcam] Goku: due dita unite alla fronte per {goku_delay:g} secondi per sparire o riapparire. "
               "Rilascia la posa prima di ripetere il gesto.")
-        print("[Webcam] Comandi: SPAZIO nuovo sfondo, F fullscreen, Q esci.")
+        print("[Webcam] Keys: SPACE new background, B use the scene as it is, F fullscreen, Q quit.")
     else:
-        print("[Webcam] Comandi nella finestra: SPAZIO nuovo sfondo, "
-              "R riappari, V svanisci, F fullscreen, Q esci.")
+        print("[Webcam] Keys, in the window: SPACE new background, B use the scene as it is, "
+              "R reappear, V vanish, F fullscreen, Q quit.")
 
     try:
         while True:
@@ -1032,33 +1112,43 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
             now = time.perf_counter()
 
             elapsed_ms = int((now - started) * 1000)
-            mp_image = None
-
-            if (mode == "goku" and background is not None
-                    and state.phase in ("ready", "vanished")
-                    and now - state.last_gesture_check >= 0.10):
+            watching = background is not None and (
+                state.phase == "ready" or (mode == "goku" and state.phase == "vanished")
+            )
+            interval = (
+                (0.0 if now < goku_alert_until else GOKU_IDLE_SECONDS) if mode == "goku"
+                else 0.08 if mode == "naruto" else GESTURE_INTERVAL_SECONDS
+            )
+            if watching and recognition.idle and now - state.last_gesture_check >= interval:
                 state.last_gesture_check = now
-                rgb = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2RGB)
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                pose = recognizer.recognize_pose(mp_image, elapsed_ms)
-                if args.gesture_debug and now - last_gesture_report >= 1.0:
-                    held = 0.0 if goku_gate.hold_started is None else now - goku_gate.hold_started
-                    print(f"[Goku] volti={recognizer.last_face_count}, "
-                          f"mani={recognizer.last_hand_count}, posa={pose}, "
-                          f"tenuta={held:.2f}/{goku_gate.hold_seconds:g} s")
+                recognition.submit((round_number, now), camera_frame, elapsed_ms)
+            recognized = recognition.poll()
+            if recognized is not None and (not watching or recognized[1][0] != round_number):
+                recognized = None
+
+            if recognized is not None and mode == "goku":
+                pose, (_, seen_at) = recognized
+                if pose:
+                    goku_alert_until = now + GOKU_ALERT_SECONDS
+                if args.gesture_debug and now - last_gesture_report >= (0.2 if pose else 1.0):
+                    held = 0.0 if goku_gate.hold_started is None else seen_at - goku_gate.hold_started
+                    print(f"[Goku] faces={recognizer.last_face_count}, "
+                          f"hands={recognizer.last_hand_count}, pose={pose}, "
+                          f"reason={recognizer.last_problem or '-'}, "
+                          f"held={held:.2f}/{goku_gate.hold_seconds:g} s")
                     last_gesture_report = now
-                if goku_gate.update(pose, now):
+                if goku_gate.update(pose, seen_at):
                     action = "Riapparizione" if state.phase == "vanished" else "Sparizione"
                     print(f"[Goku] {action}!")
                     goku_countdown_remaining = None
-                    mask = person_mask(segmenter, mp_image, elapsed_ms, width, height)
+                    mask = person_mask(segmenter, to_mp_image(camera_frame), elapsed_ms, width, height)
                     goku_effect = GokuTeleport(camera_frame, background, mask)
                     appearing = state.phase == "vanished"
                     state.phase = "goku_appearing" if appearing else "goku_vanishing"
                     state.vanish_started = time.perf_counter()
                     vanish_sound.play()
                 elif pose and goku_gate.armed and goku_gate.hold_started is not None:
-                    left = goku_gate.hold_seconds - (now - goku_gate.hold_started)
+                    left = goku_gate.hold_seconds - (seen_at - goku_gate.hold_started)
                     remaining = (max(.1,float(np.ceil(left*10)/10)) if goku_gate.hold_seconds < 1
                                  else max(1,int(np.ceil(left))))
                     if remaining != goku_countdown_remaining:
@@ -1067,29 +1157,46 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                         goku_countdown_remaining = remaining
                 elif goku_gate.hold_started is None:
                     goku_countdown_remaining = None
+            elif recognized is not None and mode == "naruto":
+                joined = recognized[0]
+                if args.gesture_debug and now - last_gesture_report >= 1.0:
+                    print(f"[Mani] rilevate={recognizer.last_hand_count}, "
+                          f"unite={joined}, vista={recognizer.preferred_view or 'full'}")
+                    last_gesture_report = now
+                if start_naruto_on_join(state, joined, time.perf_counter()):
+                    vanish_sound.play()
+            elif recognized is not None:
+                name, score = recognized[0]
+                if args.gesture_debug and now - last_gesture_report >= 1.0:
+                    print(
+                        f"[Gesto] {name}, valore={score:.2f}, "
+                        f"ritaglio={recognizer.preferred_crop or 'full'}, "
+                        f"rotazione={recognizer.preferred_rotation or 0}"
+                    )
+                    last_gesture_report = now
+                start_vanish_on_gesture(state, name, score, now)
 
+            message = None
             if state.phase == "calibrating":
-                elapsed = now - state.calibration_started
-                remaining = max(0, int(np.ceil(CALIBRATION_SECONDS - elapsed)))
-                if remaining != calibration_remaining:
-                    print(f"[Webcam] Acquisizione sfondo: {remaining} secondi.")
-                    calibration_remaining = remaining
-                if elapsed >= CALIBRATION_SECONDS - BACKGROUND_SAMPLE_SECONDS:
-                    background_samples.append(camera_frame.copy())
-                if elapsed >= CALIBRATION_SECONDS:
-                    if background_samples:
-                        stack = np.stack(background_samples[-18:], axis=0)
-                        background = np.median(stack, axis=0).astype(np.uint8)
-                    else:
-                        background = camera_frame.copy()
-                    background_samples.clear()
+                captured = capture_background.update(camera_frame, now)
+                if captured is not None:
+                    background = captured
                     state.phase = "ready"
+                    capture_status = None
+                    set_window_title(WINDOW_NAME)
+                    macos.play_ready_sound()
                     print("[Webcam] Sfondo pronto. Puoi rientrare nell'inquadratura.")
+                else:
+                    message = CAPTURE_MESSAGES[capture_background.status]
+                    if message != capture_status:
+                        capture_status = message
+                        set_window_title(f"VanishCam - {message}")
+                        print(f"[Webcam] {message}.")
                 display = camera_frame
 
             elif background is None:
                 state.phase = "calibrating"
-                state.calibration_started = now
+                capture_background.reset()
                 display = camera_frame
 
             elif mode == "goku" and state.phase in ("goku_vanishing", "goku_appearing"):
@@ -1110,34 +1217,6 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
 
             else:
                 mask = last_mask
-                if (
-                    state.phase == "ready"
-                    and mode != "goku"
-                    and now - state.last_gesture_check >=
-                    (0.08 if mode == "naruto" else GESTURE_INTERVAL_SECONDS)
-                ):
-                    state.last_gesture_check = now
-                    rgb = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2RGB)
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                    if mode != "naruto":
-                        name, score = recognize_gesture(recognizer, mp_image, elapsed_ms)
-                        if args.gesture_debug and now - last_gesture_report >= 1.0:
-                            print(
-                                f"[Gesto] {name}, valore={score:.2f}, "
-                                f"ritaglio={recognizer.preferred_crop or 'full'}, "
-                                f"rotazione={recognizer.preferred_rotation or 0}"
-                            )
-                            last_gesture_report = now
-                        start_vanish_on_gesture(state, name, score, now)
-                    else:
-                        joined = recognizer.recognize_joined_hands(mp_image, elapsed_ms)
-                        if args.gesture_debug and now - last_gesture_report >= 1.0:
-                            print(f"[Mani] rilevate={recognizer.last_hand_count}, "
-                                  f"unite={joined}, vista={recognizer.preferred_view or 'full'}")
-                            last_gesture_report = now
-                        if start_naruto_on_join(state, joined, time.perf_counter()):
-                            vanish_sound.play()
-
                 if state.phase in ("vanishing", "naruto_vanishing"):
                     # Normal tracks the silhouette at 20 Hz. Particles captures
                     # it once; Naruto needs it only while the person is visible.
@@ -1147,10 +1226,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                         or (mode == "naruto" and (log_anchor is None or now - state.vanish_started < 0.13))
                     )
                     if needs_mask:
-                        if mp_image is None:
-                            rgb = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2RGB)
-                            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                        mask = person_mask(segmenter, mp_image, elapsed_ms, width, height)
+                        mask = person_mask(segmenter, to_mp_image(camera_frame), elapsed_ms, width, height)
                         last_mask = mask
                         last_mask_at = now
                     if mode == "naruto" and log_anchor is None:
@@ -1192,14 +1268,18 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                 guard()
             if virtual_camera is not None:
                 send_virtual_frame(virtual_camera, display)
-            cv2.imshow(WINDOW_NAME, display)
+            # Without a virtual camera the window itself is shared: keep it clean.
+            if preview_pacer.due(now, virtual_camera is not None):
+                preview = capture_banner(display, message) if message and virtual_camera is not None else display
+                cv2.imshow(WINDOW_NAME, preview)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord(" "):
                 state.phase = "calibrating"
-                state.calibration_started = now
+                capture_background.reset()
+                round_number += 1
                 state.vanish_started = None
                 log_anchor = None
                 last_mask = None
@@ -1210,9 +1290,11 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
                 if goku_gate is not None:
                     goku_gate.reset()
                     goku_countdown_remaining = None
-                background_samples.clear()
-                calibration_remaining = None
-                print("[Webcam] Esci dall'inquadratura per 4 secondi: acquisisco il nuovo sfondo.")
+                capture_status = None
+                print("[Webcam] New background: step out of the frame.")
+            elif key == ord("b") and state.phase == "calibrating":
+                capture_background.force()
+                print("[Webcam] Using the scene as it is, once it is still.")
             elif key == ord("r"):
                 if background is not None and mode != "goku":
                     state.phase = "ready"
@@ -1233,7 +1315,7 @@ def run_camera(args: argparse.Namespace, resources: ExitStack, mode: str, guard=
             elif key == ord("f"):
                 state.fullscreen = not state.fullscreen
                 set_fullscreen(state.fullscreen)
-            if virtual_camera is not None:
+            if virtual_camera is not None and throttle:
                 virtual_camera.sleep_until_next_frame()
     finally:
         resources.close()

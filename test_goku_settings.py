@@ -7,9 +7,15 @@ import numpy as np
 
 from local_app import goku_settings as settings
 from local_app import vanish_cam as app
+from local_app.test_video_output import predictable_loop
 
 
 class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        mac = patch.object(app, "macos")  # Never ask for the real camera.
+        mac.start()
+        self.addCleanup(mac.stop)
+
     def test_parse_default_positive_decimals_and_decimal_comma(self):
         for text,expected in (('',1),('1',1),('0.5',.5),('0.1',.1),(' 0,5 ',.5),('.1',.1),('2.5',2.5)):
             self.assertEqual(settings.parse_goku_delay(text),expected)
@@ -91,6 +97,7 @@ class SettingsTests(unittest.TestCase):
             stack.enter_context(patch.object(app,'open_virtual_camera',return_value=None))
             stack.enter_context(patch.object(app,'VanishSound',return_value=sound))
             stack.enter_context(patch.object(app,'person_mask',return_value=np.ones((80,120),np.float32)))
+            predictable_loop(stack)
             stack.enter_context(patch.object(app.time,'perf_counter',side_effect=lambda:clock[0]))
             for name in ('namedWindow','resizeWindow','destroyAllWindows','imshow'):
                 stack.enter_context(patch.object(app.cv2,name))

@@ -17,6 +17,11 @@ def vanish_args(**overrides):
 
 
 class Itachi3DTests(unittest.TestCase):
+    def setUp(self):
+        mac = patch.object(app, "macos")  # Never ask for the real camera.
+        mac.start()
+        self.addCleanup(mac.stop)
+
     def test_engine_uses_this_apps_models(self):
         engine = app.itachi_app()
         tracking = importlib.import_module(engine.__package__ + ".tracking")

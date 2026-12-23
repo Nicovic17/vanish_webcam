@@ -37,13 +37,21 @@ try:
 except ImportError:
     from tracking import EyeTracker, GestureGate, HandSeal, Segmenter, to_mp
 try:
-    from . import camera as webcam
+    from . import background as room, camera as webcam, macos, tracking
+    from .worker import RecognitionWorker
 except ImportError:
+    import background as room
     import camera as webcam
+    import macos
+    import tracking
+    from worker import RecognitionWorker
 
 WINDOW = "Itachi Cam"
-CALIBRATION_SECONDS = 4.0
-SAMPLE_SECONDS = 0.6
+CAPTURE_MESSAGES = {
+    room.VISIBLE: "I can still see you: step completely out of the frame",
+    room.MOVING: "Something is moving: waiting for a still scene",
+    room.SETTLING: "Nobody in view: capturing the background",
+}
 
 
 def parse_args(argv=None) -> argparse.Namespace:
@@ -236,6 +244,7 @@ def open_virtual_camera(args, width: int, height: int):
         print(f"[Itachi] {message}\n[Itachi] Continuing with the preview only.")
         return None
     print(f"[Itachi] Virtual camera active: {cam.device} ({width}x{height} @ {args.fps:g} FPS)")
+    macos.warn_if_obs_is_open()
     return cam
 
 
@@ -281,19 +290,24 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     renderer = Renderer(width, height, quality.supersample, quality.msaa, quality.motion_samples)
     print(f"[Itachi] GPU: {renderer.ctx.info['GL_RENDERER']}  quality {args.quality}")
     segmenter, hands, eyes_tracker = Segmenter(), HandSeal(), EyeTracker()
+    person_detector = room.PersonDetector(tracking.SEGMENTER_MODEL, tracking.PERSON_FACE_MODEL)
+    capture_background = room.BackgroundCapture(person_detector)
+    recognition = RecognitionWorker(lambda image, ms, mask: hands(to_mp(image), ms, mask))
+    preview_pacer = macos.PreviewPacer()
+    round_number = 0  # Hands seen before an effect or a new background are ignored.
+    capture_status = None
     vcam = open_virtual_camera(args, width, height)
     gate = GestureGate()
 
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(window, min(width, 1280), min(height, 720))
+    macos.bring_to_front()
     fullscreen = args.fullscreen
     if fullscreen:
         cv2.setWindowProperty(window, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     phase = "calibrating"
     phase_started = time.perf_counter()
-    samples: list[np.ndarray] = []
-    plate: np.ndarray | None = None
     effect: ItachiEffect | None = None
     mask = dilated = None
     last_check = 0.0
@@ -302,10 +316,12 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
     t_start = time.perf_counter()
     fps_est = args.fps
     last_frame_t = t_start
-    print(f"[Itachi] Step out of the frame for {CALIBRATION_SECONDS:g} seconds: capturing the background.")
+    print("[Itachi] Step out of the frame: the background is captured as soon as the room is empty "
+          "and still. (B: use it as it is)")
 
     def start_effect(appearing: bool, frame_bgr: np.ndarray, now_ms: int) -> bool:
-        nonlocal effect, phase, phase_started, mask, dilated
+        nonlocal effect, phase, phase_started, mask, dilated, round_number
+        round_number += 1
         mask, dilated = segmenter(frame_bgr, now_ms, width, height)
         eyes_tracker(to_mp(frame_bgr), now_ms)
         try:
@@ -366,37 +382,42 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
 
             if phase == "calibrating":
                 if black or stalled:
-                    phase_started = now
-                    samples.clear()
-                elapsed = now - phase_started
-                if elapsed >= CALIBRATION_SECONDS - SAMPLE_SECONDS:
-                    samples.append(frame.copy())
-                if elapsed >= CALIBRATION_SECONDS:
-                    plate = np.median(np.stack(samples[-20:]), axis=0).astype(np.uint8)
-                    samples.clear()
-                    renderer.upload_plate(plate)
+                    capture_background.reset()
+                    captured = None
+                else:
+                    captured = capture_background.update(frame, now)
+                if captured is not None:
+                    renderer.upload_plate(captured)
                     phase = "ready"
+                    capture_status = None
                     gate.reset(armed=True)
+                    macos.play_ready_sound()
                     print("[Itachi] Background ready. Step back in and join your hands at your chest to vanish.")
                 output = frame
-                status = f"CAPTURING BACKGROUND: step out of the frame ({max(0.0, CALIBRATION_SECONDS - elapsed):.0f})"
+                status = CAPTURE_MESSAGES[capture_background.status]
+                if captured is None and status != capture_status:
+                    capture_status = status
+                    print(f"[Itachi] {status}.")
                 if stalled:
                     status = "NO SIGNAL from the webcam: check the connection (details in the console)"
                 elif black:
                     status = "BLACK IMAGE: close Zoom/Teams/OBS, check camera privacy (console)"
 
             elif phase in ("ready", "vanished"):
-                need_check = now - last_check >= 0.085
+                need_check = recognition.idle and now - last_check >= 0.085
                 if phase == "vanished" or need_check:
                     mask, dilated = segmenter(frame, ms, width, height)
                     if need_check:
                         last_check = now
-                        pose = hands(to_mp(frame), ms, mask)
-                        if args.gesture_debug and now - last_debug > 1.0:
-                            last_debug = now
-                            print(f"[Debug] hands={hands.last_hand_count} seal={pose}")
-                        if gate.update(pose, now):
-                            start_effect(phase == "vanished", frame, ms + 1)
+                        recognition.submit((round_number, now), frame, ms, mask)
+                recognized = recognition.poll()
+                if recognized is not None and recognized[1][0] == round_number:
+                    pose, (_, seen_at) = recognized
+                    if args.gesture_debug and now - last_debug > 1.0:
+                        last_debug = now
+                        print(f"[Debug] hands={hands.last_hand_count} seal={pose}")
+                    if gate.update(pose, seen_at):
+                        start_effect(phase == "vanished", frame, ms + 1)
                 if phase == "ready":
                     output = frame
                     status = "READY: hands together at chest (or V) to vanish"
@@ -429,15 +450,20 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
                 guard()
             if vcam is not None:
                 vcam.send(np.ascontiguousarray(output))
-            cv2.imshow(window, hud(output, status) if show_hud and status else output)
+            if preview_pacer.due(now, vcam is not None):
+                cv2.imshow(window, hud(output, status) if show_hud and status else output)
             key = cv2.waitKey(1) & 0xFF
             if key in (27, ord("q")):
                 break
             if key == ord(" "):
                 phase, phase_started, effect = "calibrating", now, None
-                samples.clear()
+                capture_background.reset()
+                capture_status = None
+                round_number += 1
                 sound.stop()
                 print("[Itachi] New background: step out of the frame.")
+            elif key == ord("b") and phase == "calibrating":
+                capture_background.force()
             elif key == ord("v") and phase == "ready":
                 start_effect(False, frame, ms + 1)
             elif key == ord("r") and phase == "vanished":
@@ -461,9 +487,11 @@ def run(args: argparse.Namespace, guard=None, window: str = WINDOW) -> int:
         grabber.close()
         if vcam is not None:
             vcam.close()
+        recognition.close()  # Before the models it is using.
         segmenter.close()
         hands.close()
         eyes_tracker.close()
+        person_detector.close()
         renderer.close()
         cv2.destroyAllWindows()
     return 0

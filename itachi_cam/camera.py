@@ -12,8 +12,10 @@ Problems seen on other PCs and handled here:
 
 from __future__ import annotations
 
+import json
 import os
 import platform
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -68,7 +70,9 @@ class CameraInfo:
 
 
 def list_cameras(limit: int = 10) -> list[CameraInfo]:
-    """DirectShow device names in OpenCV's CAP_DSHOW index order (empty if unknown)."""
+    """Device names in OpenCV's index order (empty if unknown)."""
+    if MACOS:
+        return _list_mac_cameras()[:limit]
     if not WINDOWS:
         return []
     try:
@@ -78,6 +82,20 @@ def list_cameras(limit: int = 10) -> list[CameraInfo]:
         print(f"[Webcam] Device names not available: {error}")
         return []
     return [CameraInfo(i, str(name)) for i, name in enumerate(names[:limit])]
+
+
+def _list_mac_cameras() -> list[CameraInfo]:
+    """OpenCV sorts AVFoundation devices by unique ID, so installing OBS can move
+    the built-in webcam from index 0 to 1: names are the only reliable guide."""
+    try:
+        found = subprocess.run(["/usr/sbin/system_profiler", "-json", "SPCameraDataType"],
+                               capture_output=True, timeout=5, check=True).stdout
+        devices = json.loads(found)["SPCameraDataType"]
+        devices = sorted(devices, key=lambda item: item["spcamera_unique-id"])
+        return [CameraInfo(i, str(item["_name"])) for i, item in enumerate(devices)]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        print(f"[Webcam] Device names not available: {error}")
+        return []
 
 
 def describe(cameras: list[CameraInfo], index: int) -> str:
@@ -93,6 +111,14 @@ def default_camera(cameras: list[CameraInfo]) -> int:
         if not cam.virtual:
             return cam.index
     return 0
+
+
+def real_camera(cameras: list[CameraInfo], index: int) -> int:
+    """Replace the app's own output with a real webcam when ``index`` points to it."""
+    chosen = next((cam for cam in cameras if cam.index == index), None)
+    if chosen is None or not chosen.is_output:
+        return index
+    return next((cam.index for cam in cameras if not cam.virtual), index)
 
 
 def is_black(frame: np.ndarray | None) -> bool:
